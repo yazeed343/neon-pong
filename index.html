@@ -1,0 +1,3114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Neon Pong VR</title>
+<link rel="icon" href="data:,">
+<!--
+  NEON PONG VR — a WebXR table tennis game in one file.
+  Open on a Meta Quest (Quest Browser, HTTPS) and press "ENTER VR".
+  On a PC it runs in "Desktop test mode" (mouse = paddle).
+  All tunable numbers are in the CONFIG object at the top of the script below.
+-->
+<style>
+  :root { --cyan:#2ff3ff; --pink:#ff2bd6; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#05010f; color:#e8f7ff;
+    font-family:"Segoe UI", Roboto, Arial, sans-serif; }
+  canvas { display:block; outline:none; }
+  #overlay { position:fixed; left:0; right:0; bottom:26px; display:flex; flex-direction:column;
+    align-items:center; gap:10px; z-index:10; pointer-events:none; }
+  #vrButton { pointer-events:auto; font:700 20px/1 "Segoe UI", Roboto, Arial, sans-serif; letter-spacing:2px;
+    color:#05010f; background:var(--cyan); border:none; border-radius:999px; padding:16px 40px; cursor:pointer;
+    box-shadow:0 0 18px var(--cyan), 0 0 42px rgba(47,243,255,.45); transition:transform .1s; }
+  #vrButton:hover:not(:disabled) { transform:scale(1.05); }
+  #vrButton:disabled { background:#3a3550; color:#aaa; box-shadow:none; cursor:default; }
+  #vrStatus { font-size:13px; opacity:.85; text-shadow:0 0 6px #000; text-align:center; max-width:90vw; }
+  #desktopLabel { position:fixed; top:12px; left:12px; z-index:10; padding:6px 12px; border:1px solid var(--pink);
+    border-radius:8px; color:var(--pink); font:600 13px "Segoe UI", Roboto, Arial, sans-serif; letter-spacing:1px;
+    background:rgba(20,0,30,.6); box-shadow:0 0 10px rgba(255,43,214,.5); }
+  #desktopHelp { position:fixed; top:12px; right:12px; z-index:10; font:12px/1.6 "Segoe UI", Roboto, Arial, sans-serif;
+    text-align:right; opacity:.8; background:rgba(10,0,25,.55); padding:8px 12px; border-radius:8px; }
+  #loading { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; z-index:20;
+    font:600 18px "Segoe UI", Roboto, Arial, sans-serif; letter-spacing:3px; color:var(--cyan);
+    text-shadow:0 0 12px var(--cyan); background:#05010f; }
+  #errorBox { display:none; position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); z-index:50;
+    max-width:80vw; max-height:70vh; overflow:auto; background:#200010; border:2px solid #ff3366; color:#ffd0dc;
+    padding:20px 24px; border-radius:12px; font:14px/1.5 monospace; white-space:pre-wrap; }
+</style>
+<script>
+  // Shows startup errors on screen, so you never get a silent black page.
+  (function () {
+    var shown = 0;
+    window.__showError = function (msg) {
+      if (shown++ > 4) return;
+      var b = document.getElementById('errorBox');
+      if (!b) { alert(msg); return; }
+      b.style.display = 'block';
+      b.textContent += msg + '\n\n';
+    };
+    window.addEventListener('error', function (e) {
+      window.__showError('Error: ' + (e.message || e) + (e.filename ? '\n' + e.filename + ':' + e.lineno : ''));
+    });
+    window.addEventListener('unhandledrejection', function (e) {
+      window.__showError('Error: ' + ((e.reason && e.reason.message) || e.reason));
+    });
+    setTimeout(function () {
+      if (!window.__gameStarted) window.__showError(
+        'The game did not start.\nMost likely three.js could not be downloaded from the internet (cdn.jsdelivr.net).\n' +
+        'Check your connection and reload. If you opened the file by double-clicking it, use a local web server instead (see instructions).');
+    }, 12000);
+  })();
+</script>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="loading">LOADING NEON PONG…</div>
+<div id="errorBox"></div>
+<div id="desktopLabel">DESKTOP TEST MODE</div>
+<div id="desktopHelp">Mouse: move paddle &nbsp;·&nbsp; Click / Space: swing &amp; serve<br>Esc / P: pause &nbsp;·&nbsp; M: main menu &nbsp;·&nbsp; 1-4: start a mode</div>
+<div id="overlay"><button id="vrButton" disabled>CHECKING VR…</button><div id="vrStatus"></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// =====================================================================
+//  1. CONFIG — every tunable number lives here. Change, save, reload.
+// =====================================================================
+const CONFIG = {
+  physics: {
+    stepsPerSecond: 360,   // fixed physics rate, independent of frame rate (higher = more precise)
+    gravity: 9.81,         // m/s². Lower = floatier ball, higher = ball drops faster
+    airDrag: 0.12,         // air resistance. Higher = ball slows down more in flight
+    magnus: 0.0009,        // how strongly spin curves the ball (Magnus effect)
+    spinDecay: 0.15,       // fraction of spin lost per second in the air
+    maxBallSpeed: 30,      // m/s hard speed cap
+    maxSpin: 900,          // rad/s hard spin cap (≈ 143 revolutions per second)
+  },
+
+  ball: {
+    radius: 0.02,          // 40 mm ball
+    count: 6,              // balls in the pool (reused, never re-created)
+    trailPoints: 22,       // length of the glowing motion trail
+    fadeTime: 1.0,         // seconds for a dead ball to fade out
+  },
+
+  table: {                 // real ITTF sizes in metres
+    length: 2.74, width: 1.525, height: 0.76, thickness: 0.03,
+    netHeight: 0.1525, netOverhang: 0.1525,
+    bounce: 0.89,          // table bounciness (restitution)
+    friction: 0.28,        // table grip: how much spin changes the bounce
+  },
+
+  paddle: {
+    halfWidth: 0.076, halfHeight: 0.08, halfThickness: 0.007,
+    bounce: 0.86,          // paddle bounciness. Higher = faster returns from the same swing
+    grip: 0.9,             // rubber grip: how much brushing turns into spin
+    spinStrength: 1.6,     // extra multiplier on spin made by brushing the ball
+    hitPower: 1.0,         // multiplier on swing speed (1 = realistic, 1.2 = arcade power)
+    gripOffset: 0.115,     // distance from your hand to the centre of the blade (m)
+    velocityWindow: 0.03,  // seconds of motion history used to measure swing speed (smoothing)
+    nativeVelocityBlend: 0.5, // mix of the headset's own controller velocity (0..1) when available
+  },
+
+  bounce: {
+    floor: 0.7, floorFriction: 0.45,   // floor bounces
+    wall: 0.85, wallFriction: 0.3,     // practice wall
+    net: 0.12,                          // how much speed the net returns (low = dead net)
+  },
+
+  aimAssist: {             // per level: Off, Low, Medium, High
+    names: ['Off', 'Low', 'Medium', 'High'],
+    strength: [0, 0.45, 0.7, 0.95],   // share of the correction that is applied
+    reach: [0, 0.18, 0.35, 0.6],      // biggest miss (m) that can still be nudged onto the table
+  },
+
+  serve: {
+    tossMultiplier: 1.0,   // how strongly your hand motion throws the ball
+    maxTossSpeed: 4.0,     // m/s cap on the toss
+    easyDropHeight: 0.30,  // easy serve: start height above the table (m)
+    easyTossUp: 1.5,       // easy serve: small upward pop (m/s)
+  },
+
+  machine: {               // Target Challenge ball machine
+    firstDelay: 2.2,       // seconds before the first ball
+    delay: 1.0,            // seconds between balls
+    levelEvery: 6,         // balls per difficulty level
+    maxLevel: 12,
+    speed: [5.2, 10.5],    // ball speed at level 1 → max level (m/s)
+    spin: [0, 460],        // max random spin at level 1 → max level (rad/s)
+    spread: [0.15, 0.58],  // how wide the balls land on your side (m)
+    targetRadius: [0.2, 0.09],
+    moveFromLevel: 4,      // targets start sliding at this level
+    moveSpeed: [0.25, 0.7],
+  },
+
+  targets: { points: 100, landingPoints: 10, maxMultiplier: 8, lives: 3, count: 2 },
+
+  timeAttack: { seconds: 60, targets: 3, speed: 6.4, spin: 120, spread: 0.4, feedDelay: 0.45, targetRadius: 0.15 },
+
+  match: { pointsToWin: 11, winBy: 2 },
+
+  // AI opponent. reaction = seconds before it starts moving, moveSpeed = m/s,
+  // reach = how close (m) its paddle must be to the ball, readNoise = how badly it misjudges the ball,
+  // baseMiss/maxSpeed/maxSpin = when it starts missing fast or spinny balls,
+  // errorRate = chance a return goes into the net/out, speed/spin = shots it plays,
+  // width/depth = where it aims on your side, placement = how often it aims away from you.
+  ai: {
+    easy:   { label: 'EASY',   reaction: 0.30, moveSpeed: 2.4, reach: 0.15, readNoise: 0.05,  baseMiss: 0.06,  maxSpeed: 9,    maxSpin: 260,
+              errorRate: 0.12, speed: [5.0, 6.6],  spin: [20, 90],   sideSpin: 20,  width: 0.32, depth: [0.65, 1.0],  placement: 0.0,
+              smash: 0.0,  smashSpeed: 10, push: 0.1,  aimNoise: 0.10, shortServe: 0.2, serveSpin: [0, 80],    serveError: 0.08 },
+    medium: { label: 'MEDIUM', reaction: 0.22, moveSpeed: 3.1, reach: 0.15, readNoise: 0.035, baseMiss: 0.03,  maxSpeed: 12.5, maxSpin: 380,
+              errorRate: 0.07, speed: [6.2, 8.6],  spin: [60, 190],  sideSpin: 40,  width: 0.48, depth: [0.5, 1.12],  placement: 0.25,
+              smash: 0.15, smashSpeed: 12.5, push: 0.2, aimNoise: 0.07, shortServe: 0.35, serveSpin: [60, 200],  serveError: 0.05 },
+    hard:   { label: 'HARD',   reaction: 0.16, moveSpeed: 3.9, reach: 0.16, readNoise: 0.022, baseMiss: 0.015, maxSpeed: 16,   maxSpin: 520,
+              errorRate: 0.04, speed: [7.6, 10.8], spin: [120, 320], sideSpin: 70,  width: 0.6,  depth: [0.4, 1.2],   placement: 0.55,
+              smash: 0.4,  smashSpeed: 15, push: 0.25, aimNoise: 0.05, shortServe: 0.5, serveSpin: [150, 330], serveError: 0.03 },
+    pro:    { label: 'PRO',    reaction: 0.11, moveSpeed: 4.7, reach: 0.17, readNoise: 0.012, baseMiss: 0.008, maxSpeed: 20,   maxSpin: 700,
+              errorRate: 0.022, speed: [9.2, 13.2], spin: [200, 450], sideSpin: 110, width: 0.66, depth: [0.32, 1.24], placement: 0.85,
+              smash: 0.65, smashSpeed: 18, push: 0.3, aimNoise: 0.035, shortServe: 0.6, serveSpin: [250, 450], serveError: 0.015 },
+  },
+
+  player: { distanceBehindTable: 0.55 },  // where "recenter" puts you, behind your end of the table (m)
+
+  effects: { maxParticles: 360, sparks: 16 },
+};
+
+// =====================================================================
+//  2. HELPERS + SAVED DATA (settings & high scores in localStorage)
+// =====================================================================
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const gauss = () => { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+const smooth01 = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const V3 = () => new THREE.Vector3();
+
+const STORAGE_KEY = 'neonPongVR.v1';
+const DEFAULT_SETTINGS = {
+  paddleHand: 'left',     // 'left' or 'right'
+  paddleAngle: 35,        // degrees the blade is tilted up from where the controller points
+  tableOffset: 0,         // table height adjustment in metres (-0.15 .. +0.15)
+  aimAssist: 1,           // 0 Off, 1 Low, 2 Medium, 3 High
+  aiDifficulty: 'medium', // easy | medium | hard | pro
+  bestOf: 3,              // 3 or 5
+  music: true,
+  musicVolume: 0.5,
+  sfxVolume: 0.8,
+  easyServe: false,
+};
+const AI_LEVELS = ['easy', 'medium', 'hard', 'pro'];
+
+const Save = {
+  settings: { ...DEFAULT_SETTINGS },
+  scores: { wall: [], targets: [], timeattack: [], vsai: { easy: { w: 0, l: 0 }, medium: { w: 0, l: 0 }, hard: { w: 0, l: 0 }, pro: { w: 0, l: 0 } } },
+  tutorialSeen: false,
+  load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+      if (!d) return;
+      if (d.settings) for (const k in DEFAULT_SETTINGS) if (typeof d.settings[k] === typeof DEFAULT_SETTINGS[k]) this.settings[k] = d.settings[k];
+      if (d.scores) {
+        for (const k of ['wall', 'targets', 'timeattack']) if (Array.isArray(d.scores[k])) this.scores[k] = d.scores[k].slice(0, 5);
+        if (d.scores.vsai) for (const k of AI_LEVELS) if (d.scores.vsai[k]) Object.assign(this.scores.vsai[k], d.scores.vsai[k]);
+      }
+      this.tutorialSeen = !!d.tutorialSeen;
+    } catch (e) { console.warn('Could not load saved data', e); }
+    const s = this.settings;
+    if (!AI_LEVELS.includes(s.aiDifficulty)) s.aiDifficulty = 'medium';
+    if (s.paddleHand !== 'left' && s.paddleHand !== 'right') s.paddleHand = 'left';
+    if (s.bestOf !== 3 && s.bestOf !== 5) s.bestOf = 3;
+    s.aimAssist = clamp(Math.round(s.aimAssist), 0, 3);
+    s.paddleAngle = clamp(s.paddleAngle, -30, 90);
+    s.tableOffset = clamp(s.tableOffset, -0.15, 0.15);
+  },
+  save() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ settings: this.settings, scores: this.scores, tutorialSeen: this.tutorialSeen })); } catch (e) { /* private mode */ }
+  },
+  addScore(mode, score) {   // returns rank 0..4, or -1 if not in the top 5
+    const list = this.scores[mode];
+    const entry = { score, date: new Date().toISOString().slice(0, 10) };
+    list.push(entry);
+    list.sort((a, b) => b.score - a.score);
+    if (list.length > 5) list.length = 5;
+    this.save();
+    return list.indexOf(entry);
+  },
+  best(mode) { const l = this.scores[mode]; return l.length ? l[0].score : 0; },
+};
+Save.load();
+const S = Save.settings;
+
+// =====================================================================
+//  3. RENDERER, SCENE, CAMERA RIG
+// =====================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05010f);
+scene.fog = new THREE.Fog(0x12032a, 14, 60);
+
+const camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.02, 260);
+const rig = new THREE.Group();          // moving the rig = moving the player (used by "recenter")
+scene.add(rig);
+rig.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xa8b4ff, 0x2a0638, 1.15));
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.5);
+keyLight.position.set(1.2, 5, 2.5);
+scene.add(keyLight);
+
+// Shared physics/world dimensions (y = height of the table top surface)
+const BALL_R = CONFIG.ball.radius;
+const TBL = {
+  hl: CONFIG.table.length / 2, hw: CONFIG.table.width / 2, y: CONFIG.table.height,
+  thick: CONFIG.table.thickness, netH: CONFIG.table.netHeight, netHW: CONFIG.table.width / 2 + CONFIG.table.netOverhang,
+};
+const ENV = { net: true, folded: false };   // folded = far half stands up as a practice wall
+const UP = new THREE.Vector3(0, 1, 0);
+const WALL_N = new THREE.Vector3(0, 0, 1);
+
+function placeDesktopCamera() {
+  camera.position.set(0, TBL.y + 0.86, TBL.hl + 1.3);
+  camera.quaternion.identity();
+  camera.lookAt(0, TBL.y + 0.02, -0.5);
+}
+
+// =====================================================================
+//  4. WORLD VISUALS — neon arena, table, net (cheap materials, no post-processing)
+// =====================================================================
+const World = {};
+
+function canvasTexture(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const radialTex = canvasTexture(128, 128, (g, w, h) => {
+  const gr = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.35, 'rgba(255,255,255,0.55)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+const neon = (hex, opacity = 1) => new THREE.MeshBasicMaterial({ color: hex, toneMapped: false, transparent: opacity < 1, opacity, fog: false });
+const additive = (hex, opacity = 1, map = null) => new THREE.MeshBasicMaterial({
+  color: hex, map, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, fog: false });
+
+function buildWorld() {
+  // --- Sky gradient dome ---
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(130, 32, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `varying vec3 vDir; void main(){
+      float h = vDir.y;
+      vec3 top = vec3(0.012,0.004,0.045), mid = vec3(0.10,0.012,0.18), hor = vec3(0.62,0.10,0.45);
+      vec3 c = mix(hor, mid, smoothstep(0.0, 0.13, h));
+      c = mix(c, top, smoothstep(0.13, 0.65, h));
+      c = mix(vec3(0.02,0.0,0.05), c, smoothstep(-0.04, 0.0, h));
+      gl_FragColor = vec4(c, 1.0); }`,
+  }));
+  sky.renderOrder = -10;
+  scene.add(sky);
+
+  // --- Stars ---
+  const starPos = [];
+  for (let i = 0; i < 700; i++) {
+    const th = Math.random() * Math.PI * 2, y = rand(0.08, 1);
+    const r = Math.sqrt(1 - y * y);
+    starPos.push(Math.cos(th) * r * 120, y * 120, Math.sin(th) * r * 120);
+  }
+  const starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+  scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false, transparent: true, opacity: 0.75, fog: false, depthWrite: false })));
+
+  // --- Synthwave sun ---
+  const sunMat = new THREE.ShaderMaterial({
+    fog: false, transparent: true,
+    vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `varying vec2 vUv; void main(){
+      vec2 c = vUv - 0.5; float r = length(c);
+      if (r > 0.5) discard;
+      float y = vUv.y;
+      vec3 col = mix(vec3(1.0,0.12,0.55), vec3(1.0,0.86,0.3), smoothstep(0.05, 0.95, y));
+      if (y < 0.5) { float s = fract(y * 13.0); float w = mix(0.6, 0.06, y / 0.5); if (s < w) discard; }
+      gl_FragColor = vec4(col, 1.0); }`,
+  });
+  const sunMesh = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), sunMat);
+  sunMesh.position.set(0, 10, -110);
+  scene.add(sunMesh);
+  const sunGlow = new THREE.Mesh(new THREE.PlaneGeometry(110, 110), additive(0xff3a8c, 0.45, radialTex));
+  sunGlow.position.set(0, 10, -112);
+  scene.add(sunGlow);
+
+  // --- Wireframe mountain ring ---
+  const segs = 96, pos = [], idx = [], ridge = [];
+  const hgt = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = i / segs * Math.PI * 2;
+    const front = Math.abs(Math.sin(a * 0.5));   // keep a low gap straight behind the opponent for the sun
+    hgt.push((3 + 9 * Math.abs(Math.sin(a * 3.1) * Math.cos(a * 1.7)) + rand(0, 4)) * (0.35 + 0.65 * smooth01(Math.abs(a - Math.PI * 1.5) / 0.6)) * (0.6 + 0.4 * front));
+  }
+  hgt[segs] = hgt[0];
+  for (let i = 0; i <= segs; i++) {
+    const a = i / segs * Math.PI * 2;
+    const cx = Math.cos(a), cz = Math.sin(a);
+    pos.push(cx * 92, -1, cz * 92, cx * 86, hgt[i], cz * 86);
+    if (i < segs) {
+      const b = i * 2;
+      idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+      ridge.push(cx * 86, hgt[i], cz * 86, Math.cos((i + 1) / segs * Math.PI * 2) * 86, hgt[i + 1], Math.sin((i + 1) / segs * Math.PI * 2) * 86);
+    }
+  }
+  const mGeo = new THREE.BufferGeometry();
+  mGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  mGeo.setIndex(idx);
+  scene.add(new THREE.Mesh(mGeo, new THREE.MeshBasicMaterial({ color: 0x12032a, fog: false, side: THREE.DoubleSide })));
+  const rGeo = new THREE.BufferGeometry();
+  rGeo.setAttribute('position', new THREE.Float32BufferAttribute(ridge, 3));
+  scene.add(new THREE.LineSegments(rGeo, new THREE.LineBasicMaterial({ color: 0xff2bd6, fog: false, transparent: true, opacity: 0.8 })));
+
+  // --- Neon grid floor (one shader, one draw call) ---
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(240, 240), new THREE.ShaderMaterial({
+    fog: false,
+    uniforms: { uLine: { value: new THREE.Color(0x2ff3ff) }, uLine2: { value: new THREE.Color(0xff2bd6) } },
+    vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix * vec4(position,1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform vec3 uLine; uniform vec3 uLine2; varying vec3 vW;
+      float gridLine(vec2 p, float s){ vec2 g = p / s; vec2 d = abs(fract(g - 0.5) - 0.5) / fwidth(g); return 1.0 - min(min(d.x, d.y), 1.0); }
+      void main(){
+        float dist = length(vW.xz);
+        float fade = 1.0 - smoothstep(5.0, 70.0, dist);
+        float nearF = exp(-dist * 0.1);
+        vec3 c = vec3(0.012, 0.0, 0.035);
+        c += uLine * gridLine(vW.xz, 1.0) * (0.18 + 0.6 * nearF) * fade;
+        c += uLine2 * gridLine(vW.xz, 6.0) * 0.75 * fade;
+        c += vec3(0.08, 0.0, 0.14) * exp(-dist * dist * 0.06);
+        gl_FragColor = vec4(c, 1.0); }`,
+  }));
+  floor.rotation.x = -Math.PI / 2;
+  scene.add(floor);
+
+  // --- Neon pillars around the play area (gives a sense of space) ---
+  const pillarGeo = new THREE.BoxGeometry(0.06, 4.5, 0.06);
+  [[-4.2, -4.5, 0xff2bd6], [4.2, -4.5, 0x2ff3ff], [-4.2, 3.6, 0x2ff3ff], [4.2, 3.6, 0xff2bd6]].forEach(([x, z, c]) => {
+    const p = new THREE.Mesh(pillarGeo, neon(c)); p.position.set(x, 2.25, z); scene.add(p);
+    const g = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 1.4), additive(c, 0.35, radialTex));
+    g.rotation.x = -Math.PI / 2; g.position.set(x, 0.01, z); scene.add(g);
+  });
+
+  buildTable();
+}
+
+function buildTable() {
+  const { hl, hw, thick } = TBL;
+  const W = hw * 2;
+  const table = new THREE.Group();
+  World.table = table;
+  scene.add(table);
+
+  const topMat = new THREE.MeshLambertMaterial({ color: 0x0d2c6e });
+  const sideMat = neon(0x2ff3ff);
+  const lineMat = neon(0xe8fbff);
+  const lineGlow = additive(0x2ff3ff, 0.22, radialTex);
+
+  const makeHalf = (dir) => {           // dir = +1 near half (player), -1 far half
+    const g = new THREE.Group();
+    const top = new THREE.Mesh(new THREE.BoxGeometry(W, thick, hl), topMat);
+    top.position.set(0, -thick / 2, dir * hl / 2);
+    g.add(top);
+    const lw = 0.02, ly = 0.0012;
+    const addLine = (w, d, x, z) => {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), lineMat);
+      m.rotation.x = -Math.PI / 2; m.position.set(x, ly, z); g.add(m);
+    };
+    addLine(lw, hl, -hw + lw / 2, dir * hl / 2);
+    addLine(lw, hl, hw - lw / 2, dir * hl / 2);
+    addLine(W, lw, 0, dir * (hl - lw / 2));
+    addLine(0.006, hl, 0, dir * hl / 2);           // centre line
+    // glowing rim on the table's side faces
+    const rimL = new THREE.Mesh(new THREE.BoxGeometry(0.004, thick * 0.7, hl), sideMat); rimL.position.set(-hw - 0.001, -thick / 2, dir * hl / 2); g.add(rimL);
+    const rimR = rimL.clone(); rimR.position.x = hw + 0.001; g.add(rimR);
+    const rimE = new THREE.Mesh(new THREE.BoxGeometry(W, thick * 0.7, 0.004), sideMat); rimE.position.set(0, -thick / 2, dir * (hl + 0.001)); g.add(rimE);
+    // soft halo along the edges
+    const halo = new THREE.Mesh(new THREE.PlaneGeometry(W + 0.3, hl + 0.15), lineGlow);
+    halo.rotation.x = -Math.PI / 2; halo.position.set(0, -thick - 0.004, dir * hl / 2); g.add(halo);
+    return g;
+  };
+  table.add(makeHalf(1));
+  World.farHinge = new THREE.Group();     // rotates up for the practice wall
+  World.farHinge.add(makeHalf(-1));
+  table.add(World.farHinge);
+
+  // --- Net ---
+  const net = new THREE.Group();
+  World.net = net;
+  const netTex = canvasTexture(32, 32, (g) => {
+    g.clearRect(0, 0, 32, 32);
+    g.strokeStyle = 'rgba(190,240,255,0.7)'; g.lineWidth = 3; g.strokeRect(0, 0, 32, 32);
+  });
+  netTex.wrapS = netTex.wrapT = THREE.RepeatWrapping;
+  netTex.repeat.set(TBL.netHW * 2 / 0.018, TBL.netH / 0.018);
+  const netMesh = new THREE.Mesh(new THREE.PlaneGeometry(TBL.netHW * 2, TBL.netH - 0.012),
+    new THREE.MeshBasicMaterial({ map: netTex, transparent: true, side: THREE.DoubleSide, depthWrite: false, toneMapped: false, color: 0xbff6ff }));
+  netMesh.position.y = (TBL.netH - 0.012) / 2;
+  net.add(netMesh);
+  const tape = new THREE.Mesh(new THREE.BoxGeometry(TBL.netHW * 2, 0.014, 0.006), neon(0xffffff));
+  tape.position.y = TBL.netH - 0.007; net.add(tape);
+  const tapeGlow = new THREE.Mesh(new THREE.PlaneGeometry(TBL.netHW * 2 + 0.2, 0.12), additive(0xff2bd6, 0.55, radialTex));
+  tapeGlow.position.y = TBL.netH - 0.01; net.add(tapeGlow);
+  const postGeo = new THREE.BoxGeometry(0.022, TBL.netH + 0.02, 0.022);
+  for (const s of [-1, 1]) {
+    const post = new THREE.Mesh(postGeo, neon(0xff2bd6)); post.position.set(s * (TBL.netHW + 0.011), TBL.netH / 2 - 0.01, 0); net.add(post);
+  }
+  table.add(net);
+
+  // --- Legs (outside the table group so they can stretch with table height) ---
+  World.legs = [];
+  const legGeo = new THREE.BoxGeometry(0.05, 1, 0.05);
+  const legMat = new THREE.MeshLambertMaterial({ color: 0x1b1630 });
+  const footMat = additive(0xff2bd6, 0.6, radialTex);
+  for (const [x, z] of [[-hw + 0.18, hl - 0.3], [hw - 0.18, hl - 0.3], [-hw + 0.18, -hl + 0.3], [hw - 0.18, -hl + 0.3]]) {
+    const leg = new THREE.Mesh(legGeo, legMat); leg.position.set(x, 0, z); scene.add(leg);
+    const foot = new THREE.Mesh(new THREE.PlaneGeometry(0.35, 0.35), footMat); foot.rotation.x = -Math.PI / 2; foot.position.set(x, 0.012, z); scene.add(foot);
+    World.legs.push({ leg, foot, far: z < 0 });
+  }
+  // Under-table neon glow on the floor
+  const under = new THREE.Mesh(new THREE.PlaneGeometry(W + 1.8, hl * 2 + 1.8), additive(0x6a2bff, 0.5, radialTex));
+  under.rotation.x = -Math.PI / 2; under.position.y = 0.006; scene.add(under);
+}
+
+// Moves the table (and everything that depends on its height) after a height change.
+function layoutWorld() {
+  TBL.y = CONFIG.table.height + S.tableOffset;
+  World.table.position.y = TBL.y;
+  for (const l of World.legs) {
+    const h = TBL.y - TBL.thick;
+    l.leg.scale.y = h; l.leg.position.y = h / 2;
+    l.leg.visible = !(ENV.folded && l.far);
+  }
+  if (typeof onTableMoved === 'function') onTableMoved();
+}
+
+// Practice wall: fold the far half up (animated)
+const Fold = { cur: 0, target: 0 };
+function setFolded(on, instant = false) {
+  ENV.folded = on;
+  ENV.net = !on;
+  World.net.visible = !on;
+  Fold.target = on ? 1 : 0;
+  if (instant) Fold.cur = Fold.target;
+  layoutWorld();
+}
+function updateFold(dt) {
+  if (Fold.cur !== Fold.target) {
+    const d = Fold.target - Fold.cur;
+    Fold.cur = Math.abs(d) < dt * 2 ? Fold.target : Fold.cur + Math.sign(d) * dt * 2;
+  }
+  World.farHinge.rotation.x = smooth01(Fold.cur) * Math.PI / 2;
+}
+
+buildWorld();
+// =====================================================================
+//  5. EFFECTS — additive glow points (1 draw call each), sparks, trails,
+//     rings and floating score text. Everything is pooled and reused.
+// =====================================================================
+const GLOW_UNIFORMS = { uScale: { value: 600 } };
+const glowMaterial = new THREE.ShaderMaterial({
+  uniforms: GLOW_UNIFORMS,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+  vertexShader: `
+    attribute float aSize; attribute float aAlpha; attribute vec3 aColor;
+    uniform float uScale;
+    varying float vAlpha; varying vec3 vColor;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = aAlpha > 0.002 ? min(aSize * uScale * projectionMatrix[1][1] / max(-mv.z, 0.05), 256.0) : 0.0;
+      vAlpha = aAlpha; vColor = aColor;
+    }`,
+  fragmentShader: `
+    varying float vAlpha; varying vec3 vColor;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float d = dot(c, c) * 4.0;
+      if (d >= 1.0) discard;
+      float a = exp(-d * 3.2) * (1.0 - d);
+      vec3 col = vColor * a + vec3(pow(a, 5.0)) * 0.7;
+      gl_FragColor = vec4(col * vAlpha, 1.0);
+    }`,
+});
+
+class GlowPoints {
+  constructor(count) {
+    this.count = count;
+    this.pos = new Float32Array(count * 3);
+    this.col = new Float32Array(count * 3);
+    this.size = new Float32Array(count);
+    this.alpha = new Float32Array(count);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aColor', new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aAlpha', new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
+    this.geo = g;
+    this.points = new THREE.Points(g, glowMaterial);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 6;
+    scene.add(this.points);
+  }
+  set(i, x, y, z, r, g, b, size, alpha) {
+    const i3 = i * 3;
+    this.pos[i3] = x; this.pos[i3 + 1] = y; this.pos[i3 + 2] = z;
+    this.col[i3] = r; this.col[i3 + 1] = g; this.col[i3 + 2] = b;
+    this.size[i] = size; this.alpha[i] = alpha;
+  }
+  flush() { for (const k in this.geo.attributes) this.geo.attributes[k].needsUpdate = true; }
+}
+
+const Particles = {
+  init() {
+    const n = CONFIG.effects.maxParticles;
+    this.n = n; this.gp = new GlowPoints(n);
+    this.vel = new Float32Array(n * 3); this.life = new Float32Array(n); this.max = new Float32Array(n);
+    this.base = new Float32Array(n); this.grav = new Float32Array(n);
+    this.cursor = 0; this.dirty = false;
+  },
+  // Spawn a burst of glowing sparks.
+  burst(p, color, count, speed, life = 0.45, size = 0.018, gravity = 4) {
+    for (let k = 0; k < count; k++) {
+      const i = this.cursor; this.cursor = (this.cursor + 1) % this.n;
+      let x = gauss(), y = gauss() + 0.4, z = gauss();
+      const l = Math.hypot(x, y, z) || 1;
+      const s = speed * rand(0.35, 1);
+      this.vel[i * 3] = x / l * s; this.vel[i * 3 + 1] = y / l * s; this.vel[i * 3 + 2] = z / l * s;
+      this.life[i] = this.max[i] = life * rand(0.6, 1.25);
+      this.base[i] = size * rand(0.6, 1.4);
+      this.grav[i] = gravity;
+      this.gp.set(i, p.x, p.y, p.z, color.r, color.g, color.b, this.base[i], 1);
+    }
+    this.dirty = true;
+  },
+  update(dt) {
+    if (!this.dirty) return;
+    let any = false;
+    const P = this.gp.pos, V = this.vel;
+    for (let i = 0; i < this.n; i++) {
+      if (this.life[i] <= 0) continue;
+      this.life[i] -= dt;
+      if (this.life[i] <= 0) { this.gp.alpha[i] = 0; continue; }
+      any = true;
+      const i3 = i * 3, damp = 1 - 2.2 * dt;
+      V[i3] *= damp; V[i3 + 1] = V[i3 + 1] * damp - this.grav[i] * dt; V[i3 + 2] *= damp;
+      P[i3] += V[i3] * dt; P[i3 + 1] += V[i3 + 1] * dt; P[i3 + 2] += V[i3 + 2] * dt;
+      const a = this.life[i] / this.max[i];
+      this.gp.alpha[i] = a;
+      this.gp.size[i] = this.base[i] * (0.4 + 0.6 * a);
+    }
+    this.gp.flush();
+    this.dirty = any;
+  },
+};
+
+// Hit-strength colour: soft = cyan, medium = yellow, hard = hot pink
+const _c1 = new THREE.Color(0x33ffff), _c2 = new THREE.Color(0xffe94a), _c3 = new THREE.Color(0xff2b8a);
+function strengthColor(s, out = new THREE.Color()) {
+  s = clamp(s, 0, 1);
+  return s < 0.5 ? out.copy(_c1).lerp(_c2, s * 2) : out.copy(_c2).lerp(_c3, (s - 0.5) * 2);
+}
+
+// Expanding rings (table bounces, target explosions)
+const Rings = {
+  list: [],
+  init() {
+    const geo = new THREE.RingGeometry(0.82, 1, 40);
+    geo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 10; i++) {
+      const m = new THREE.Mesh(geo, additive(0xffffff, 1));
+      m.visible = false; m.renderOrder = 4; scene.add(m);
+      this.list.push({ m, t: 0, life: 1, r0: 0, r1: 1 });
+    }
+    this.next = 0;
+  },
+  spawn(pos, color, r0, r1, life) {
+    const r = this.list[this.next]; this.next = (this.next + 1) % this.list.length;
+    r.m.position.copy(pos); r.m.material.color.set(color);
+    r.t = 0; r.life = life; r.r0 = r0; r.r1 = r1; r.m.visible = true;
+    r.m.scale.setScalar(r0);
+  },
+  update(dt) {
+    for (const r of this.list) {
+      if (!r.m.visible) continue;
+      r.t += dt;
+      const k = r.t / r.life;
+      if (k >= 1) { r.m.visible = false; continue; }
+      r.m.scale.setScalar(lerp(r.r0, r.r1, 1 - (1 - k) * (1 - k)));
+      r.m.material.opacity = (1 - k) * 0.9;
+    }
+  },
+};
+
+// Floating "+300" text
+const Popups = {
+  list: [],
+  init() {
+    for (let i = 0; i < 4; i++) {
+      const c = document.createElement('canvas'); c.width = 256; c.height = 96;
+      const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.1575), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false, fog: false }));
+      m.visible = false; m.renderOrder = 12; scene.add(m);
+      this.list.push({ c, ctx: c.getContext('2d'), tex, m, t: 0 });
+    }
+    this.next = 0;
+  },
+  spawn(text, color, pos) {
+    const p = this.list[this.next]; this.next = (this.next + 1) % this.list.length;
+    const g = p.ctx;
+    g.clearRect(0, 0, 256, 96);
+    g.font = `900 64px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.shadowColor = color; g.shadowBlur = 16; g.fillStyle = color; g.fillText(text, 128, 50);
+    g.shadowBlur = 0; g.fillStyle = '#ffffff'; g.globalAlpha = 0.85; g.fillText(text, 128, 50); g.globalAlpha = 1;
+    p.tex.needsUpdate = true;
+    p.m.position.copy(pos); p.t = 0; p.m.visible = true;
+  },
+  update(dt, camPos) {
+    for (const p of this.list) {
+      if (!p.m.visible) continue;
+      p.t += dt;
+      if (p.t > 1.3) { p.m.visible = false; continue; }
+      p.m.position.y += dt * 0.35;
+      p.m.material.opacity = p.t < 0.9 ? 1 : 1 - (p.t - 0.9) / 0.4;
+      p.m.lookAt(camPos);
+    }
+  },
+};
+
+// =====================================================================
+//  6. AUDIO — everything synthesized with the Web Audio API (no files).
+//     Positional sounds use HRTF panners so hits come from the ball.
+// =====================================================================
+const Sfx = {
+  ctx: null,
+  init() {
+    if (this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = this.ctx = new AC();
+    this.master = ctx.createGain(); this.master.gain.value = 0.9; this.master.connect(ctx.destination);
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.threshold.value = -12; this.comp.ratio.value = 5; this.comp.attack.value = 0.003; this.comp.release.value = 0.15;
+    this.comp.connect(this.master);
+    this.sfx = ctx.createGain(); this.sfx.connect(this.comp);
+    this.musicBus = ctx.createGain(); this.musicBus.connect(this.comp);
+    const len = ctx.sampleRate;
+    this.noise = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = this.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.applyVolumes();
+  },
+  resume() { if (this.ctx && this.ctx.state !== 'running') this.ctx.resume(); },
+  applyVolumes() {
+    if (!this.ctx) return;
+    this.sfx.gain.value = S.sfxVolume;
+    this.musicBus.gain.value = S.music ? S.musicVolume * 0.55 : 0;
+  },
+  dest(pos) {
+    if (!pos) return this.sfx;
+    const p = this.ctx.createPanner();
+    p.panningModel = 'HRTF'; p.distanceModel = 'inverse';
+    p.refDistance = 0.8; p.maxDistance = 40; p.rolloffFactor = 0.9;
+    if (p.positionX) { p.positionX.value = pos.x; p.positionY.value = pos.y; p.positionZ.value = pos.z; }
+    else p.setPosition(pos.x, pos.y, pos.z);
+    p.connect(this.sfx);
+    return p;
+  },
+  tone(o) {
+    if (!this.ctx) return;
+    const ctx = this.ctx, t = ctx.currentTime + (o.delay || 0);
+    const osc = ctx.createOscillator(); osc.type = o.type || 'sine';
+    osc.frequency.setValueAtTime(o.f, t);
+    if (o.f2) osc.frequency.exponentialRampToValueAtTime(o.f2, t + o.dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(o.vol, t + (o.attack || 0.003));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + o.dur);
+    osc.connect(g); g.connect(this.dest(o.pos));
+    osc.start(t); osc.stop(t + o.dur + 0.05);
+  },
+  hiss(o) {
+    if (!this.ctx) return;
+    const ctx = this.ctx, t = ctx.currentTime + (o.delay || 0);
+    const src = ctx.createBufferSource(); src.buffer = this.noise;
+    const f = ctx.createBiquadFilter(); f.type = o.type || 'bandpass'; f.frequency.value = o.f; f.Q.value = o.q || 1;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(o.vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + o.dur);
+    src.connect(f); f.connect(g); g.connect(this.dest(o.pos));
+    src.start(t, Math.random() * 0.5); src.stop(t + o.dur + 0.05);
+  },
+  // ---------- game sounds ----------
+  paddle(pos, s) {
+    const f = 1000 + 750 * s;
+    this.tone({ f, f2: f * 0.55, dur: 0.05 + 0.04 * s, vol: 0.3 + 0.55 * s, pos });
+    this.hiss({ f: 2300 + 2000 * s, q: 1.3, dur: 0.03, vol: 0.25 + 0.5 * s, pos });
+    if (s > 0.55) this.tone({ f: 190, f2: 90, type: 'triangle', dur: 0.08, vol: 0.3 * s, pos });
+  },
+  aiPaddle(pos, s) { this.paddle(pos, s * 0.85); },
+  table(pos, s) {
+    this.tone({ f: 760 + 260 * s, f2: 480, dur: 0.05, vol: 0.14 + 0.38 * s, pos });
+    this.hiss({ f: 1700, q: 1.6, dur: 0.028, vol: 0.12 + 0.26 * s, pos });
+  },
+  net(pos) {
+    this.hiss({ f: 380, q: 0.7, dur: 0.13, vol: 0.5, pos, type: 'lowpass' });
+    this.tone({ f: 150, f2: 90, dur: 0.1, vol: 0.2, pos });
+  },
+  floor(pos, s) { this.tone({ f: 560, f2: 360, dur: 0.05, vol: 0.05 + 0.2 * s, pos }); },
+  wall(pos, s) {
+    this.tone({ f: 520, f2: 320, dur: 0.07, vol: 0.2 + 0.35 * s, pos });
+    this.hiss({ f: 1200, q: 1, dur: 0.04, vol: 0.18 + 0.2 * s, pos });
+  },
+  target(pos, combo) {
+    const base = 660 * Math.pow(1.06, Math.min(combo, 10));
+    [0, 4, 7, 12].forEach((st, i) => this.tone({ f: base * 2 ** (st / 12), type: 'triangle', dur: 0.2, vol: 0.24, pos, delay: i * 0.045 }));
+    this.hiss({ f: 6000, q: 0.7, dur: 0.3, vol: 0.14, pos, type: 'highpass' });
+  },
+  combo(level) {
+    const f = 330 * 2 ** (Math.min(level, 12) / 12);
+    this.tone({ f, f2: f * 2, type: 'sawtooth', dur: 0.25, vol: 0.1 });
+    this.tone({ f: f * 1.5, f2: f * 3, type: 'square', dur: 0.2, vol: 0.05, delay: 0.06 });
+  },
+  miss() { this.tone({ f: 320, f2: 80, type: 'sawtooth', dur: 0.45, vol: 0.16 }); },
+  pointWon() { [0, 4, 7].forEach((st, i) => this.tone({ f: 523 * 2 ** (st / 12), type: 'triangle', dur: 0.22, vol: 0.2, delay: i * 0.08 })); },
+  pointLost() { [7, 3, 0].forEach((st, i) => this.tone({ f: 392 * 2 ** (st / 12), type: 'triangle', dur: 0.25, vol: 0.18, delay: i * 0.09 })); },
+  gameOver(won) {
+    const seq = won ? [0, 4, 7, 12, 16, 19, 24] : [12, 10, 7, 5, 3, 0];
+    seq.forEach((st, i) => this.tone({ f: (won ? 392 : 330) * 2 ** (st / 12), type: 'triangle', dur: 0.3, vol: 0.2, delay: i * 0.11 }));
+  },
+  levelUp() { [0, 7, 12].forEach((st, i) => this.tone({ f: 440 * 2 ** (st / 12), type: 'square', dur: 0.14, vol: 0.08, delay: i * 0.07 })); },
+  click() { this.tone({ f: 1250, f2: 1700, type: 'square', dur: 0.04, vol: 0.08 }); },
+  hover() { this.tone({ f: 900, dur: 0.025, vol: 0.035 }); },
+  toss(pos) { this.tone({ f: 480, f2: 720, dur: 0.06, vol: 0.07, pos }); },
+  machine(pos) {
+    this.hiss({ f: 900, q: 0.8, dur: 0.12, vol: 0.4, pos, type: 'lowpass' });
+    this.tone({ f: 230, f2: 110, type: 'triangle', dur: 0.1, vol: 0.25, pos });
+  },
+  tick() { this.tone({ f: 1000, dur: 0.06, vol: 0.12, type: 'square' }); },
+  go() { this.tone({ f: 1500, dur: 0.25, vol: 0.14, type: 'square' }); },
+  // Keep the listener glued to the player's head
+  updateListener(cam) {
+    if (!this.ctx) return;
+    const L = this.ctx.listener, e = cam.matrixWorld.elements;
+    const px = e[12], py = e[13], pz = e[14];
+    const fx = -e[8], fy = -e[9], fz = -e[10], ux = e[4], uy = e[5], uz = e[6];
+    if (L.positionX) {
+      L.positionX.value = px; L.positionY.value = py; L.positionZ.value = pz;
+      L.forwardX.value = fx; L.forwardY.value = fy; L.forwardZ.value = fz;
+      L.upX.value = ux; L.upY.value = uy; L.upZ.value = uz;
+    } else { L.setPosition(px, py, pz); L.setOrientation(fx, fy, fz, ux, uy, uz); }
+  },
+};
+
+// Simple synthwave loop: drums, bass, arpeggio and pads, scheduled ahead in time.
+const Music = {
+  playing: false, step: 0, next: 0, timer: null, bpm: 104,
+  chords: [ { root: 45, notes: [57, 60, 64] }, { root: 41, notes: [53, 57, 60] }, { root: 48, notes: [55, 60, 64] }, { root: 43, notes: [55, 59, 62] } ],
+  start() {
+    if (!Sfx.ctx || this.playing) return;
+    const ctx = Sfx.ctx;
+    if (!this.delay) {
+      this.delay = ctx.createDelay(1); this.delay.delayTime.value = 60 / this.bpm * 0.75;
+      this.fb = ctx.createGain(); this.fb.gain.value = 0.32;
+      this.dlp = ctx.createBiquadFilter(); this.dlp.type = 'lowpass'; this.dlp.frequency.value = 2200;
+      this.delay.connect(this.dlp); this.dlp.connect(this.fb); this.fb.connect(this.delay); this.dlp.connect(Sfx.musicBus);
+    }
+    this.playing = true; this.step = 0; this.next = ctx.currentTime + 0.1;
+    this.timer = setInterval(() => this.schedule(), 25);
+  },
+  stop() { this.playing = false; clearInterval(this.timer); this.timer = null; },
+  midi(m) { return 440 * Math.pow(2, (m - 69) / 12); },
+  schedule() {
+    const ctx = Sfx.ctx;
+    if (!ctx || ctx.state !== 'running') { if (ctx) this.next = ctx.currentTime + 0.1; return; }
+    const sixteenth = 60 / this.bpm / 4;
+    while (this.next < ctx.currentTime + 0.15) {
+      this.play(this.step, this.next, sixteenth);
+      this.next += sixteenth;
+      this.step = (this.step + 1) % 64;
+    }
+  },
+  voice(type, f, t, dur, vol, cutoff, dest, attack = 0.005, detune = 0) {
+    const ctx = Sfx.ctx;
+    const o = ctx.createOscillator(); o.type = type; o.frequency.value = f; o.detune.value = detune;
+    const flt = ctx.createBiquadFilter(); flt.type = 'lowpass'; flt.frequency.value = cutoff;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(flt); flt.connect(g); g.connect(dest);
+    o.start(t); o.stop(t + dur + 0.05);
+    return g;
+  },
+  play(step, t, sx) {
+    const ctx = Sfx.ctx, bus = Sfx.musicBus;
+    const bar = Math.floor(step / 16), s = step % 16, ch = this.chords[bar];
+    // drums
+    if (s % 4 === 0) {      // kick
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+      g.gain.setValueAtTime(0.55, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+      o.connect(g); g.connect(bus); o.start(t); o.stop(t + 0.25);
+    }
+    if (s === 4 || s === 12) {  // snare
+      const n = ctx.createBufferSource(); n.buffer = Sfx.noise;
+      const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.8;
+      const g = ctx.createGain(); g.gain.setValueAtTime(0.3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+      n.connect(f); f.connect(g); g.connect(bus); n.start(t, Math.random() * 0.5); n.stop(t + 0.2);
+    }
+    if (s % 4 === 2) {      // hat
+      const n = ctx.createBufferSource(); n.buffer = Sfx.noise;
+      const f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7500;
+      const g = ctx.createGain(); g.gain.setValueAtTime(0.09, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+      n.connect(f); f.connect(g); g.connect(bus); n.start(t, Math.random() * 0.5); n.stop(t + 0.06);
+    }
+    // bass (8th notes, octave bounce)
+    if (s % 2 === 0) this.voice('sawtooth', this.midi(ch.root + (s % 4 === 2 ? 12 : 0)), t, sx * 1.8, 0.2, 520, bus);
+    // arpeggio (16ths) into a delay
+    const arp = [0, 1, 2, 1, 0, 2, 1, 2][s % 8];
+    const g = this.voice('square', this.midi(ch.notes[arp] + 12), t, sx * 0.9, 0.045, 2600, bus);
+    g.connect(this.delay);
+    // pad at the start of each bar
+    if (s === 0) for (const n of ch.notes) {
+      this.voice('sawtooth', this.midi(n), t, sx * 16, 0.045, 900, bus, 0.5, -7);
+      this.voice('sawtooth', this.midi(n), t, sx * 16, 0.045, 900, bus, 0.5, 7);
+    }
+  },
+};
+// =====================================================================
+//  7. PHYSICS — custom ball physics. No library.
+//     • fixed timestep with sub-steps (CONFIG.physics.stepsPerSecond)
+//     • gravity + quadratic air drag + Magnus force from spin
+//     • spin-aware bounces (friction at the contact point creates/uses spin)
+//     • continuous collision vs. the paddle (swept in paddle space) → no tunnelling
+// =====================================================================
+
+// Free flight for one step (semi-implicit Euler)
+function integrate(p, v, w, dt) {
+  const P = CONFIG.physics;
+  const sp = Math.hypot(v.x, v.y, v.z);
+  const k = P.airDrag * sp, m = P.magnus;
+  const ax = -k * v.x + m * (w.y * v.z - w.z * v.y);
+  const ay = -k * v.y + m * (w.z * v.x - w.x * v.z) - P.gravity;
+  const az = -k * v.z + m * (w.x * v.y - w.y * v.x);
+  v.x += ax * dt; v.y += ay * dt; v.z += az * dt;
+  p.x += v.x * dt; p.y += v.y * dt; p.z += v.z * dt;
+  const decay = 1 - P.spinDecay * dt;
+  w.x *= decay; w.y *= decay; w.z *= decay;
+}
+
+// Bounce a ball (velocity v, spin w) off a surface with normal n.
+// e = restitution, mu = friction, spinGain scales the spin that friction creates.
+// Friction pushes the contact point towards rolling (hollow sphere: I = 2/3 m r²).
+const _vt = V3(), _rv = V3(), _wc = V3(), _vc = V3(), _dv = V3(), _dw = V3();
+function bounceOff(v, w, n, e, mu, spinGain = 1) {
+  const vn = v.dot(n);
+  if (vn >= 0) return 0;
+  _vt.copy(v).addScaledVector(n, -vn);
+  _rv.copy(n).multiplyScalar(-BALL_R);
+  _wc.crossVectors(w, _rv);
+  _vc.copy(_vt).add(_wc);                       // velocity of the contact point
+  v.addScaledVector(n, -vn * (1 + e));          // normal part: reverse and lose energy
+  const vcLen = _vc.length();
+  if (vcLen > 1e-6) {
+    const jMax = mu * (1 + e) * -vn;            // Coulomb friction limit
+    const dv = Math.min(0.4 * vcLen, jMax);      // 0.4 = enough to reach rolling
+    _dv.copy(_vc).multiplyScalar(-dv / vcLen);
+    v.add(_dv);
+    _dw.crossVectors(_rv, _dv).multiplyScalar(1.5 / (BALL_R * BALL_R) * spinGain);
+    w.add(_dw);
+  }
+  return -vn;
+}
+
+function clampBall(v, w) {
+  const P = CONFIG.physics;
+  const s = v.length(); if (s > P.maxBallSpeed) v.multiplyScalar(P.maxBallSpeed / s);
+  const ws = w.length(); if (ws > P.maxSpin) w.multiplyScalar(P.maxSpin / ws);
+}
+
+// Collisions with net, practice wall, table, floor and arena.
+// body = {p, v, w, prev}; cb(type, side, speed) reports events (may be null).
+function collideEnv(b, dt, cb) {
+  const p = b.p, q = b.prev, v = b.v;
+  if (ENV.net) collideNet(b, cb);
+  if (ENV.folded) collideWall(b, cb);
+
+  // ---- table top ----
+  const top = TBL.y + BALL_R;
+  const zMin = ENV.folded ? 0 : -TBL.hl;
+  if (p.y < top && q.y >= top - 0.003 && v.y < 0) {
+    const t = q.y > p.y ? clamp((q.y - top) / (q.y - p.y), 0, 1) : 0;
+    const cx = q.x + (p.x - q.x) * t, cz = q.z + (p.z - q.z) * t;
+    if (Math.abs(cx) <= TBL.hw + BALL_R * 0.25 && cz <= TBL.hl + BALL_R * 0.25 && cz >= zMin - BALL_R * 0.25) {
+      p.x = cx; p.z = cz; p.y = top;
+      const vin = -v.y;
+      if (vin < 0.3) {                         // resting / rolling
+        v.y = 0;
+        const f = Math.max(0, 1 - 0.6 * dt); v.x *= f; v.z *= f;
+      } else {
+        const e = clamp(CONFIG.table.bounce - 0.004 * vin, 0.72, 0.93);
+        bounceOff(v, b.w, UP, e, CONFIG.table.friction, 1);
+        if (cb) cb('table', cz >= 0 ? 'near' : 'far', vin);
+      }
+    }
+  }
+
+  // ---- table body (edges / underside) ----
+  if (p.y < top && p.y > TBL.y - TBL.thick - BALL_R) {
+    const ax = Math.abs(p.x);
+    if (ax < TBL.hw + BALL_R && p.z < TBL.hl + BALL_R && p.z > zMin - BALL_R) {
+      const dx = TBL.hw + BALL_R - ax;
+      const dzN = TBL.hl + BALL_R - p.z, dzF = ENV.folded ? 9 : p.z - (zMin - BALL_R);
+      const dyT = top - p.y, dyB = p.y - (TBL.y - TBL.thick - BALL_R);
+      const m = Math.min(dx, dzN, dzF, dyT, dyB);
+      if (m === dyT) {                          // edge ball: it clipped the top edge
+        p.y = top;
+        if (v.y < 0) { const vin = -v.y; bounceOff(v, b.w, UP, 0.8, CONFIG.table.friction, 1); if (cb && vin > 0.3) cb('table', p.z >= 0 ? 'near' : 'far', vin); }
+      } else if (m === dx) { p.x = Math.sign(p.x) * (TBL.hw + BALL_R); if (v.x * p.x < 0) { v.x *= -0.45; if (cb) cb('edge', null, 1); } }
+      else if (m === dzN) { p.z = TBL.hl + BALL_R; if (v.z < 0) { v.z *= -0.45; if (cb) cb('edge', null, 1); } }
+      else if (m === dzF) { p.z = zMin - BALL_R; if (v.z > 0) { v.z *= -0.45; if (cb) cb('edge', null, 1); } }
+      else { p.y = TBL.y - TBL.thick - BALL_R; if (v.y > 0) v.y *= -0.3; }
+    }
+  }
+
+  // ---- floor ----
+  if (p.y < BALL_R) {
+    p.y = BALL_R;
+    if (v.y < -0.45) { const vin = -v.y; bounceOff(v, b.w, UP, CONFIG.bounce.floor, CONFIG.bounce.floorFriction, 1); if (cb) cb('floor', null, vin); }
+    else { v.y = 0; const f = Math.max(0, 1 - 1.5 * dt); v.x *= f; v.z *= f; }
+  }
+
+  // ---- arena bounds ----
+  if (Math.abs(p.x) > 7) { p.x = Math.sign(p.x) * 7; v.x *= -0.5; if (cb) cb('arena', null, 0); }
+  if (Math.abs(p.z) > 9) { p.z = Math.sign(p.z) * 9; v.z *= -0.5; if (cb) cb('arena', null, 0); }
+}
+
+function collideNet(b, cb) {
+  const p = b.p, q = b.prev, v = b.v;
+  const Rn = BALL_R + 0.002;
+  let side, t;
+  if (q.z >= Rn) side = 1; else if (q.z <= -Rn) side = -1; else side = 0;
+  if (side !== 0) {
+    if (side * p.z >= Rn) return;
+    const d0 = side * q.z, d1 = side * p.z;
+    t = (d0 - Rn) / (d0 - d1);
+  } else {
+    if (Math.abs(p.z) >= Rn) return;
+    side = v.z > 0 ? -1 : 1; t = 0;
+  }
+  const cx = q.x + (p.x - q.x) * t, cy = q.y + (p.y - q.y) * t;
+  const topY = TBL.y + TBL.netH;
+  if (Math.abs(cx) > TBL.netHW + BALL_R * 0.5 || cy < TBL.y - 0.005 || cy > topY + BALL_R * 0.7) return;
+  if (cy < topY - BALL_R * 0.35) {              // into the net mesh: dies
+    p.set(cx, cy, side * Rn);
+    v.z = -v.z * CONFIG.bounce.net; v.x *= 0.5; v.y *= 0.5; b.w.multiplyScalar(0.4);
+    if (cb) cb('net', 'solid', Math.abs(v.z));
+  } else {                                       // clipped the tape: pops up, may roll over
+    p.set(cx, Math.max(cy, topY + BALL_R * 0.75), side * Rn);
+    v.z *= 0.5; v.x *= 0.85; v.y = Math.abs(v.y) * 0.35 + 0.25 + Math.abs(v.z) * 0.06; b.w.multiplyScalar(0.6);
+    if (cb) cb('net', 'cord', Math.abs(v.z));
+  }
+}
+
+function collideWall(b, cb) {
+  const p = b.p, q = b.prev;
+  if (q.z < BALL_R - 1e-6 || p.z >= BALL_R) return;
+  const t = (q.z - BALL_R) / (q.z - p.z);
+  const cx = q.x + (p.x - q.x) * t, cy = q.y + (p.y - q.y) * t;
+  if (Math.abs(cx) > TBL.hw + BALL_R * 0.3 || cy < TBL.y - BALL_R || cy > TBL.y + TBL.hl + BALL_R * 0.3) return;
+  p.set(cx, cy, BALL_R);
+  const vin = -b.v.z;
+  bounceOff(b.v, b.w, WALL_N, CONFIG.bounce.wall, CONFIG.bounce.wallFriction, 1);
+  if (cb) cb('wall', null, vin);
+}
+
+// ---------------------------------------------------------------------
+//  Prediction helpers (used by aim assist, the AI and the ball machine)
+// ---------------------------------------------------------------------
+const PRED_DT = 1 / 240;
+const _fp = V3(), _fv = V3(), _fw = V3(), _end = V3(), _err = V3();
+
+// Fly freely (no collisions) for T seconds; writes the end position.
+function flyFree(p0, v0, w0, T, outP) {
+  _fp.copy(p0); _fv.copy(v0); _fw.copy(w0);
+  let t = 0;
+  while (t < T - 1e-9) { const d = Math.min(PRED_DT, T - t); integrate(_fp, _fv, _fw, d); t += d; }
+  outP.copy(_fp);
+}
+
+// Shooting method: find launch velocity so the ball (with this spin) is at `target` after T seconds.
+function solveShot(p0, target, T, w, outV) {
+  const g = CONFIG.physics.gravity;
+  outV.subVectors(target, p0).divideScalar(T);
+  outV.y += 0.5 * g * T;
+  for (let i = 0; i < 8; i++) {
+    flyFree(p0, outV, w, T, _end);
+    _err.subVectors(target, _end);
+    if (_err.lengthSq() < 4e-6) break;
+    outV.addScaledVector(_err, 1 / T);
+  }
+  return outV;
+}
+
+// Height (m) by which a free-flying ball clears the net tape (negative = hits the net).
+function netClearance(p0, v0, w0) {
+  _fp.copy(p0); _fv.copy(v0); _fw.copy(w0);
+  let pz = _fp.z, py = _fp.y;
+  for (let t = 0; t < 2.5; t += PRED_DT) {
+    integrate(_fp, _fv, _fw, PRED_DT);
+    if ((pz > 0) !== (_fp.z > 0)) {
+      const f = pz / (pz - _fp.z);
+      const y = py + (_fp.y - py) * f;
+      return y - BALL_R - (TBL.y + TBL.netH);
+    }
+    pz = _fp.z; py = _fp.y;
+  }
+  return 9;
+}
+
+// Where does a free-flying ball first come down to table height (or hit the net)?
+const LAND = { x: 0, z: 0, t: 0, net: false };
+function predictLanding(p0, v0, w0) {
+  _fp.copy(p0); _fv.copy(v0); _fw.copy(w0);
+  let pz = _fp.z, py = _fp.y;
+  for (let t = PRED_DT; t < 2.5; t += PRED_DT) {
+    integrate(_fp, _fv, _fw, PRED_DT);
+    if (ENV.net && (pz > 0) !== (_fp.z > 0)) {
+      const f = pz / (pz - _fp.z), y = py + (_fp.y - py) * f;
+      if (y > TBL.y && y < TBL.y + TBL.netH + BALL_R * 0.8 && Math.abs(_fp.x) < TBL.netHW) { LAND.net = true; LAND.x = _fp.x; LAND.z = 0; LAND.t = t; return LAND; }
+    }
+    if (_fv.y < 0 && _fp.y <= TBL.y + BALL_R) { LAND.net = false; LAND.x = _fp.x; LAND.z = _fp.z; LAND.t = t; return LAND; }
+    if (_fp.y < 0) break;
+    pz = _fp.z; py = _fp.y;
+  }
+  return null;
+}
+
+// Where does a ball reach the practice wall plane?
+const WALLHIT = { x: 0, y: 0, t: 0 };
+function predictWall(p0, v0, w0) {
+  _fp.copy(p0); _fv.copy(v0); _fw.copy(w0);
+  for (let t = PRED_DT; t < 2; t += PRED_DT) {
+    integrate(_fp, _fv, _fw, PRED_DT);
+    if (_fp.z <= BALL_R) { WALLHIT.x = _fp.x; WALLHIT.y = _fp.y; WALLHIT.t = t; return WALLHIT; }
+    if (_fp.y < TBL.y - 0.1) return null;
+  }
+  return null;
+}
+
+// Full simulation with collisions; records table/net/floor events (for the AI and serve search).
+const PB = { p: V3(), v: V3(), w: V3(), prev: V3() };
+const SIM_EVENTS = [];
+for (let i = 0; i < 8; i++) SIM_EVENTS.push({ type: '', side: '', t: 0, p: V3() });
+let SIM_COUNT = 0, _simT = 0;
+const _simCb = (type, side) => {
+  if (SIM_COUNT >= SIM_EVENTS.length || type === 'edge' || type === 'arena') return;
+  const e = SIM_EVENTS[SIM_COUNT++]; e.type = type; e.side = side; e.t = _simT; e.p.copy(PB.p);
+};
+function simulateEvents(p0, v0, w0, maxT, maxEvents = 4) {
+  PB.p.copy(p0); PB.v.copy(v0); PB.w.copy(w0);
+  SIM_COUNT = 0; _simT = 0;
+  while (_simT < maxT && SIM_COUNT < maxEvents) {
+    PB.prev.copy(PB.p);
+    integrate(PB.p, PB.v, PB.w, PRED_DT);
+    _simT += PRED_DT;
+    collideEnv(PB, PRED_DT, _simCb);
+    if (SIM_COUNT && SIM_EVENTS[SIM_COUNT - 1].type === 'floor') break;
+  }
+  return SIM_COUNT;
+}
+
+// ---------------------------------------------------------------------
+//  Aim assist — subtle: only nudges shots that *almost* land.
+// ---------------------------------------------------------------------
+const _aimT = V3(), _aimV = V3();
+function applyAimAssist(ball, kind) {
+  if (!kind) return;
+  const lvl = Desktop.active ? 3 : S.aimAssist;      // desktop test mode always uses High
+  const strength = CONFIG.aimAssist.strength[lvl], reach = CONFIG.aimAssist.reach[lvl];
+  if (!strength) return;
+  const b = ball.body;
+  if (b.v.z > -0.8) return;                  // only shots travelling towards the far side
+  if (kind === 'far') {
+    const r = predictLanding(b.p, b.v, b.w);
+    if (!r) return;
+    const mx = TBL.hw - 0.05, zNear = -0.14, zFar = -TBL.hl + 0.06;
+    let tx = clamp(r.x, -mx, mx), tz = clamp(r.z, zFar, zNear);
+    let miss;
+    if (r.net) { tz = -0.5; miss = 0.1 + Math.abs(r.x - tx); }
+    else miss = Math.hypot(tx - r.x, tz - r.z);
+    if (miss < 0.002 || miss > reach) return;
+    _aimT.set(tx, TBL.y + BALL_R, tz);
+    let T = Math.max(0.12, r.net ? r.t * 1.7 : r.t);
+    solveShot(b.p, _aimT, T, b.w, _aimV);
+    for (let k = 0; k < 5 && netClearance(b.p, _aimV, b.w) < 0.02; k++) { T *= 1.12; solveShot(b.p, _aimT, T, b.w, _aimV); }
+    b.v.lerp(_aimV, strength);
+  } else if (kind === 'wall') {
+    const r = predictWall(b.p, b.v, b.w);
+    if (!r) return;
+    const tx = clamp(r.x, -TBL.hw + 0.1, TBL.hw - 0.1), ty = clamp(r.y, TBL.y + 0.15, TBL.y + 1.0);
+    const miss = Math.hypot(tx - r.x, ty - r.y);
+    if (miss < 0.002 || miss > reach * 1.5) return;
+    _aimT.set(tx, ty, BALL_R);
+    solveShot(b.p, _aimT, r.t, b.w, _aimV);
+    b.v.lerp(_aimV, strength);
+  }
+}
+
+// ---------------------------------------------------------------------
+//  Balls (pooled). Each ball: physics body + mesh + blob shadow + trail.
+// ---------------------------------------------------------------------
+const ballTex = canvasTexture(128, 64, (g, w, h) => {
+  g.fillStyle = '#fff4e6'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#ff8a2b'; g.fillRect(0, h / 2 - 3, w, 6);          // equator stripe → you can see spin
+  g.fillRect(w * 0.25 - 3, 0, 6, h); g.fillRect(w * 0.75 - 3, 0, 6, h);
+});
+const ballGeo = new THREE.SphereGeometry(BALL_R, 20, 14);
+const shadowGeo = new THREE.CircleGeometry(BALL_R * 1.4, 20); shadowGeo.rotateX(-Math.PI / 2);
+const shadowTex = canvasTexture(64, 64, (g, w, h) => {
+  const gr = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(0.6, 'rgba(0,0,0,0.7)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+
+class Ball {
+  constructor(i) {
+    this.i = i;
+    this.body = { p: V3(), v: V3(), w: V3(), prev: V3() };
+    this.mat = new THREE.MeshBasicMaterial({ map: ballTex, transparent: true, toneMapped: false });
+    this.mesh = new THREE.Mesh(ballGeo, this.mat);
+    this.mesh.visible = false; scene.add(this.mesh);
+    this.shadowMat = new THREE.MeshBasicMaterial({ map: shadowTex, color: 0x000000, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
+    this.shadow = new THREE.Mesh(shadowGeo, this.shadowMat);
+    this.shadow.visible = false; this.shadow.renderOrder = 2; scene.add(this.shadow);
+    this.trail = []; for (let k = 0; k < CONFIG.ball.trailPoints; k++) this.trail.push(V3());
+    this.trailHead = 0; this.trailCount = 0;
+    this.state = 'off';      // off | held | live
+    this.cb = (type, side, speed) => Game.pushEvent(type, this, side, speed);
+    this.reset();
+  }
+  reset() {
+    this.lastHitBy = null; this.paddleSide = 0; this.slowTime = 0; this.fading = false; this.fadeDelay = 0;
+    this.opacity = 1; this.age = 0; this.stoppedSent = false; this.trailCount = 0; this.tag = null;
+    this.body.v.set(0, 0, 0); this.body.w.set(0, 0, 0);
+  }
+  recordTrail() {
+    this.trail[this.trailHead].copy(this.body.p);
+    this.trailHead = (this.trailHead + 1) % this.trail.length;
+    if (this.trailCount < this.trail.length) this.trailCount++;
+  }
+}
+
+const _rotQ = new THREE.Quaternion(), _axis = V3();
+const Balls = {
+  list: [],
+  init() { for (let i = 0; i < CONFIG.ball.count; i++) this.list.push(new Ball(i)); },
+  spawn() {
+    let b = this.list.find(x => x.state === 'off');
+    if (!b) b = this.list.find(x => x.fading) || this.list.reduce((a, c) => (c.age > a.age ? c : a));
+    b.reset(); b.state = 'held';
+    b.mesh.visible = true; b.shadow.visible = true; b.mat.opacity = 1;
+    return b;
+  },
+  hold(b, pos) { b.state = 'held'; b.body.p.copy(pos); b.body.prev.copy(pos); b.body.v.set(0, 0, 0); },
+  launch(b, pos, vel, spin) {
+    b.body.p.copy(pos); b.body.prev.copy(pos); b.body.v.copy(vel);
+    if (spin) b.body.w.copy(spin); else b.body.w.set(0, 0, 0);
+    b.state = 'live'; b.trailCount = 0; b.slowTime = 0;
+  },
+  fade(b, delay = 0) { if (b.state !== 'off' && !b.fading) { b.fading = true; b.fadeDelay = delay; } },
+  fadeAll(delay = 0) { for (const b of this.list) this.fade(b, delay); },
+  kill(b) { b.state = 'off'; b.mesh.visible = false; b.shadow.visible = false; b.fading = false; b.trailCount = 0; },
+  clear() { for (const b of this.list) this.kill(b); },
+  anyLive() { return this.list.some(b => b.state === 'live' && !b.fading); },
+  update(dt) {
+    for (const b of this.list) {
+      if (b.state === 'off') continue;
+      b.age += dt;
+      const { p, w } = b.body;
+      b.mesh.position.copy(p);
+      const ws = w.length();
+      if (ws > 0.5 && b.state === 'live') { _axis.copy(w).divideScalar(ws); _rotQ.setFromAxisAngle(_axis, ws * dt); b.mesh.quaternion.premultiply(_rotQ); }
+      if (b.fading) {
+        if (b.fadeDelay > 0) b.fadeDelay -= dt;
+        else { b.opacity -= dt / CONFIG.ball.fadeTime; if (b.opacity <= 0) { this.kill(b); continue; } }
+      }
+      b.mat.opacity = b.opacity;
+      // blob shadow straight below the ball (helps depth perception a lot in VR)
+      const onTable = Math.abs(p.x) <= TBL.hw && p.z <= TBL.hl && p.z >= (ENV.folded ? 0 : -TBL.hl) && p.y >= TBL.y;
+      const sy = onTable ? TBL.y + 0.0015 : 0.002;
+      const h = Math.max(0, p.y - sy);
+      b.shadow.position.set(p.x, sy, p.z);
+      b.shadow.scale.setScalar(1 + h * 1.6);
+      b.shadowMat.opacity = clamp(0.6 - h * 0.4, 0.1, 0.6) * b.opacity;
+    }
+  },
+};
+
+// Glowing head + short motion trail for every ball, all in one Points object.
+const Trails = {
+  init() {
+    this.per = CONFIG.ball.trailPoints + 1;
+    this.gp = new GlowPoints(CONFIG.ball.count * this.per);
+  },
+  update() {
+    const n = CONFIG.ball.trailPoints;
+    for (const b of Balls.list) {
+      const base = b.i * this.per;
+      if (b.state === 'off') { for (let k = 0; k < this.per; k++) this.gp.alpha[base + k] = 0; continue; }
+      const p = b.body.p, op = b.opacity;
+      this.gp.set(base, p.x, p.y, p.z, 1.0, 0.72, 0.42, 0.085, 0.85 * op);
+      const sp = b.body.v.length();
+      const tAlpha = clamp((sp - 1.2) / 4, 0, 1) * op * (b.state === 'live' ? 1 : 0);
+      for (let k = 0; k < n; k++) {
+        const idx = base + 1 + k;
+        if (k >= b.trailCount || tAlpha <= 0) { this.gp.alpha[idx] = 0; continue; }
+        const src = b.trail[(b.trailHead - 1 - k + n * 2) % n];
+        const f = 1 - k / n;
+        this.gp.set(idx, src.x, src.y, src.z, 1.0, 0.35 + 0.4 * f, 0.55 - 0.2 * f, 0.008 + 0.03 * f, 0.55 * f * tAlpha);
+      }
+    }
+    this.gp.flush();
+  },
+};
+// =====================================================================
+//  8. INPUT — VR controllers (gamepad buttons, poses) + desktop mouse/keyboard
+// =====================================================================
+const BTN = { TRIGGER: 0, SQUEEZE: 1, STICK: 3, A: 4, B: 5 };   // xr-standard mapping (A/X = 4, B/Y = 5)
+
+const Input = {
+  controllers: [],
+  hands: { left: null, right: null },
+  init() {
+    for (let i = 0; i < 2; i++) {
+      const ray = renderer.xr.getController(i);
+      const grip = renderer.xr.getControllerGrip(i);
+      rig.add(ray); rig.add(grip);
+      const c = { i, ray, grip, source: null, hand: null, prev: [], down: [], up: [], held: [] };
+      ray.addEventListener('connected', (e) => {
+        c.source = e.data; c.hand = e.data.handedness;
+        if (c.hand === 'left' || c.hand === 'right') this.hands[c.hand] = c;
+      });
+      ray.addEventListener('disconnected', () => {
+        if (c.hand && this.hands[c.hand] === c) this.hands[c.hand] = null;
+        c.source = null; c.hand = null;
+      });
+      this.controllers.push(c);
+    }
+  },
+  update() {
+    for (const c of this.controllers) {
+      const gp = c.source && c.source.gamepad;
+      for (let k = 0; k < 6; k++) {
+        const pressed = !!(gp && gp.buttons[k] && gp.buttons[k].pressed);
+        c.down[k] = pressed && !c.prev[k];
+        c.up[k] = !pressed && !!c.prev[k];
+        c.held[k] = pressed;
+        c.prev[k] = pressed;
+      }
+    }
+  },
+  paddleCtrl() { return this.hands[S.paddleHand] || null; },
+  ballCtrl() { return this.hands[S.paddleHand === 'left' ? 'right' : 'left'] || null; },
+  anyDown(k) { return this.controllers.find(c => c.source && c.down[k]) || null; },
+  pulse(c, intensity, ms) {
+    const gp = c && c.source && c.source.gamepad;
+    if (!gp) return;
+    try {
+      const h = gp.hapticActuators && gp.hapticActuators[0];
+      if (h && h.pulse) h.pulse(clamp(intensity, 0, 1), ms);
+      else if (gp.vibrationActuator && gp.vibrationActuator.playEffect)
+        gp.vibrationActuator.playEffect('dual-rumble', { duration: ms, strongMagnitude: clamp(intensity, 0, 1), weakMagnitude: clamp(intensity, 0, 1) });
+    } catch (e) { /* haptics not available */ }
+  },
+};
+
+const Desktop = {
+  active: true,            // false while in VR
+  mouse: new THREE.Vector2(0, -0.2),
+  click: false,            // left click this frame
+  swing: false,            // swing request this frame
+  keys: {},
+  init() {
+    const el = renderer.domElement;
+    window.addEventListener('mousemove', (e) => {
+      this.mouse.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+    });
+    el.addEventListener('mousedown', (e) => { if (e.button === 0) { this.click = true; userGesture(); } });
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    window.addEventListener('keydown', (e) => {
+      userGesture();
+      if (e.repeat) return;
+      this.keys[e.code] = true;
+      if (e.code === 'Space') e.preventDefault();
+    });
+  },
+  consumeKey(code) { if (this.keys[code]) { this.keys[code] = false; return true; } return false; },
+  endFrame() { this.click = false; this.keys = {}; },
+};
+
+function userGesture() {
+  Sfx.init(); Sfx.resume();
+  if (S.music && !Music.playing) Music.start();
+}
+
+// =====================================================================
+//  9. PADDLE — follows the controller grip, measures smoothed velocity
+// =====================================================================
+function makePaddleMesh(rimColor) {
+  const g = new THREE.Group();
+  const hw = CONFIG.paddle.halfWidth, hh = CONFIG.paddle.halfHeight, ht = CONFIG.paddle.halfThickness;
+  const wood = new THREE.MeshLambertMaterial({ color: 0x5a3d22 });
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, ht * 1.2, 40), wood);
+  core.rotation.x = Math.PI / 2; core.scale.set(hw, 1, hh); g.add(core);
+  const faceGeo = new THREE.CircleGeometry(1, 40);
+  const red = new THREE.Mesh(faceGeo, new THREE.MeshLambertMaterial({ color: 0xc0102e, emissive: 0x30000a }));
+  red.scale.set(hw * 0.985, hh * 0.985, 1); red.position.z = ht * 0.62; g.add(red);
+  const black = new THREE.Mesh(faceGeo, new THREE.MeshLambertMaterial({ color: 0x15151c, emissive: 0x05050a }));
+  black.scale.set(hw * 0.985, hh * 0.985, 1); black.position.z = -ht * 0.62; black.rotation.y = Math.PI; g.add(black);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(1, 0.04, 8, 56), neon(rimColor));
+  rim.scale.set(hw + 0.001, hh + 0.001, 1.2); g.add(rim);
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.1, 0.024), wood);
+  handle.position.y = -(hh + 0.045); g.add(handle);
+  const strip = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.012, 0.026), neon(rimColor));
+  strip.position.y = -(hh + 0.02); g.add(strip);
+  const glow = new THREE.Mesh(new THREE.PlaneGeometry(hw * 3.4, hh * 3.4), additive(rimColor, 0.22, radialTex));
+  glow.position.z = -0.001; g.add(glow);
+  return g;
+}
+
+// Tracks recent poses → smoothed linear & angular velocity.
+class MotionTracker {
+  constructor(n = 12) {
+    this.t = new Float64Array(n); this.p = []; this.q = [];
+    for (let i = 0; i < n; i++) { this.p.push(V3()); this.q.push(new THREE.Quaternion()); }
+    this.n = n; this.head = 0; this.count = 0;
+    this.vel = V3(); this.angVel = V3();
+  }
+  reset() { this.count = 0; this.vel.set(0, 0, 0); this.angVel.set(0, 0, 0); }
+  push(time, pos, quat) {
+    this.t[this.head] = time; this.p[this.head].copy(pos); this.q[this.head].copy(quat);
+    this.head = (this.head + 1) % this.n; if (this.count < this.n) this.count++;
+    this.compute();
+  }
+  compute() {
+    if (this.count < 2) { this.vel.set(0, 0, 0); this.angVel.set(0, 0, 0); return; }
+    const newest = (this.head - 1 + this.n) % this.n;
+    let k = 1, old = (newest - 1 + this.n) % this.n;
+    const win = CONFIG.paddle.velocityWindow;
+    while (k < this.count - 1 && this.t[newest] - this.t[old] < win) { k++; old = (newest - k + this.n) % this.n; }
+    const dt = Math.max(1e-4, this.t[newest] - this.t[old]);
+    this.vel.subVectors(this.p[newest], this.p[old]).divideScalar(dt);
+    _tq.copy(this.q[old]).invert().premultiply(this.q[newest]);        // q_new * q_old^-1
+    if (_tq.w < 0) { _tq.x = -_tq.x; _tq.y = -_tq.y; _tq.z = -_tq.z; _tq.w = -_tq.w; }
+    const s = Math.sqrt(Math.max(0, 1 - _tq.w * _tq.w));
+    const ang = 2 * Math.acos(clamp(_tq.w, -1, 1));
+    if (s > 1e-5) this.angVel.set(_tq.x / s, _tq.y / s, _tq.z / s).multiplyScalar(ang / dt); else this.angVel.set(0, 0, 0);
+    if (this.vel.length() > 20) this.vel.setLength(20);      // fastest real swings are ~15 m/s
+    if (this.angVel.length() > 60) this.angVel.setLength(60);
+  }
+}
+const _tq = new THREE.Quaternion();
+
+const _gp = V3(), _gq = new THREE.Quaternion(), _gs = V3(), _rq = new THREE.Quaternion(), _nv = V3(), _na = V3(), _tmp = V3(), _rp = V3();
+// Controller pose: position from the grip (your hand), orientation from the target ray
+// (consistent "pointing forward" axes on every controller and both hands).
+function controllerPose(c, outPos, outQuat) {
+  const g = c.grip.visible, r = c.ray.visible;
+  if (!g && !r) return false;
+  if (r) c.ray.matrixWorld.decompose(_rp, outQuat, _gs);
+  if (g) { c.grip.matrixWorld.decompose(outPos, g && !r ? outQuat : _rq, _gs); }
+  else outPos.copy(_rp);
+  return true;
+}
+const PlayerPaddle = {
+  active: false,
+  cur: { pos: V3(), quat: new THREE.Quaternion() },
+  simPrev: { pos: V3(), quat: new THREE.Quaternion() },   // pose at the end of the last physics step
+  tracker: new MotionTracker(),
+  vel: V3(), angVel: V3(),
+  offsetQuat: new THREE.Quaternion(), offsetPos: V3(),
+  normal: V3(),
+  swingT: -1,           // desktop swing animation
+  init() {
+    this.mesh = makePaddleMesh(0x2ff3ff);
+    scene.add(this.mesh);
+    this.updateGripOffset();
+    this.setGhost(true);
+  },
+  // Desktop test mode: see-through paddle so it doesn't hide the table. Solid in VR.
+  setGhost(on) {
+    this.mesh.traverse(o => { if (o.material && o.material.blending !== THREE.AdditiveBlending) { o.material.transparent = on; o.material.opacity = on ? 0.55 : 1; o.material.depthWrite = !on; o.material.needsUpdate = true; } });
+  },
+  // Grip angle: blade axis tilted `paddleAngle` degrees up from the controller's pointing direction
+  // (WebXR target-ray space: -Z = where you point, +Y = up, +X = right), face normal along the side
+  // axis, so the rubber faces the same way as your palm — like a real shakehand grip.
+  updateGripOffset() {
+    const th = THREE.MathUtils.degToRad(S.paddleAngle);
+    const B = new THREE.Vector3(0, Math.sin(th), -Math.cos(th));
+    const N = new THREE.Vector3(S.paddleHand === 'left' ? 1 : -1, 0, 0);
+    const X = new THREE.Vector3().crossVectors(B, N);
+    const m = new THREE.Matrix4().makeBasis(X, B, N);
+    this.offsetQuat.setFromRotationMatrix(m);
+    this.offsetPos.copy(B).multiplyScalar(CONFIG.paddle.gripOffset);
+  },
+  resetMotion() {
+    this.tracker.reset();
+    this.simPrev.pos.copy(this.cur.pos); this.simPrev.quat.copy(this.cur.quat);
+  },
+  update(dt, time) {
+    let ok = false;
+    if (renderer.xr.isPresenting) {
+      const c = Input.paddleCtrl();
+      if (c && controllerPose(c, _gp, _gq)) {
+        this.cur.quat.multiplyQuaternions(_gq, this.offsetQuat);
+        this.cur.pos.copy(this.offsetPos).applyQuaternion(_gq).add(_gp);
+        ok = true;
+      }
+    } else {
+      ok = this.updateDesktop(dt);
+    }
+    if (!ok) { this.active = false; this.mesh.visible = false; return; }
+    const wasActive = this.active;
+    this.active = true; this.mesh.visible = renderer.xr.isPresenting || !Menu.visible;
+    if (!wasActive || this.cur.pos.distanceTo(this.simPrev.pos) > Math.max(0.25, 25 * dt)) this.resetMotion();   // tracking glitch (>25 m/s): no sweep
+    this.tracker.push(time, this.cur.pos, this.cur.quat);
+    this.vel.copy(this.tracker.vel); this.angVel.copy(this.tracker.angVel);
+    // Blend in the headset's own controller velocity when the browser provides it.
+    if (renderer.xr.isPresenting) {
+      const c = Input.paddleCtrl(), bl = CONFIG.paddle.nativeVelocityBlend;
+      if (c && c.grip.hasLinearVelocity && bl > 0) {
+        rig.getWorldQuaternion(_rq);
+        _nv.copy(c.grip.linearVelocity).applyQuaternion(_rq);
+        if (c.grip.hasAngularVelocity) {
+          _na.copy(c.grip.angularVelocity).applyQuaternion(_rq);
+          _nv.add(_tmp.subVectors(this.cur.pos, _gp).cross(_na).negate());   // ω × r
+          this.angVel.lerp(_na, bl);
+        }
+        this.vel.lerp(_nv, bl);
+      }
+    }
+    this.mesh.position.copy(this.cur.pos);
+    this.mesh.quaternion.copy(this.cur.quat);
+    this.normal.set(0, 0, 1).applyQuaternion(this.cur.quat);
+  },
+  // Desktop: mouse moves the paddle on a vertical plane behind your end of the table; click = swing.
+  _ray: new THREE.Raycaster(), _plane: new THREE.Plane(), _hit: V3(), _basis: new THREE.Matrix4(),
+  updateDesktop(dt) {
+    if (Game.state !== 'play') { this.swingT = -1; }
+    this._ray.setFromCamera(Desktop.mouse, camera);
+    this._plane.set(new THREE.Vector3(0, 0, 1), -(TBL.hl + 0.24));
+    if (!this._ray.ray.intersectPlane(this._plane, this._hit)) return this.active;
+    const x = clamp(this._hit.x, -1.1, 1.1), y = clamp(this._hit.y, TBL.y - 0.05, TBL.y + 0.9);
+    let k = 0;
+    if (this.swingT >= 0) {
+      this.swingT += dt;
+      const t1 = 0.12, t2 = 0.25;
+      if (this.swingT < t1) k = smooth01(this.swingT / t1);
+      else if (this.swingT < t1 + t2) k = 1 - smooth01((this.swingT - t1) / t2);
+      else { this.swingT = -1; k = 0; }
+    }
+    this.cur.pos.set(x, y + 0.06 * k, TBL.hl + 0.24 - 0.32 * k);
+    const open = 0.12 + clamp((0.3 - (y - TBL.y)) * 0.9, 0, 0.3);   // low ball → open the face to lift it
+    const N = _tmp.set(-x * 0.3, open, -1).normalize();
+    const Y = _nv.copy(UP).addScaledVector(N, -N.y).normalize();
+    const X = _na.crossVectors(Y, N);
+    this._basis.makeBasis(X, Y, N);
+    this.cur.quat.setFromRotationMatrix(this._basis);
+    return true;
+  },
+  desktopSwing() { if (this.swingT < 0 || this.swingT > 0.3) this.swingT = 0; },
+  subPose(alpha, outP, outQ) {
+    outP.lerpVectors(this.simPrev.pos, this.cur.pos, alpha);
+    outQ.slerpQuaternions(this.simPrev.quat, this.cur.quat, alpha);
+  },
+  commitSim() { this.simPrev.pos.copy(this.cur.pos); this.simPrev.quat.copy(this.cur.quat); },
+};
+
+// Off hand (ball hand): small glowing holder + ghost ball hint, and its own motion tracker for tosses.
+const OffHand = {
+  pos: V3(), quat: new THREE.Quaternion(), tracker: new MotionTracker(), active: false, recent: [],
+  tossVelocity(out) {   // strongest upward hand motion in the last 0.12 s
+    out.copy(this.tracker.vel);
+    for (const r of this.recent) if (r.v.y > out.y) out.copy(r.v);
+    return out;
+  },
+  init() {
+    this.marker = new THREE.Group();
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.004, 8, 32), neon(0xff2bd6));
+    ring.position.set(0, 0.03, -0.02); ring.rotation.x = Math.PI / 2; this.marker.add(ring);
+    this.marker.add(new THREE.Mesh(new THREE.SphereGeometry(0.008, 10, 8), neon(0xff2bd6)));
+    this.ghost = new THREE.Mesh(ballGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.25, depthWrite: false }));
+    this.marker.add(this.ghost); this.ghost.position.set(0, 0.06, -0.03);
+    this.marker.visible = false;
+    scene.add(this.marker);
+  },
+  ballPos(out) { return out.set(0, 0.06, -0.03).applyQuaternion(this.quat).add(this.pos); },
+  update(time) {
+    const c = renderer.xr.isPresenting ? Input.ballCtrl() : null;
+    if (!c || !controllerPose(c, this.pos, this.quat)) { this.active = false; this.marker.visible = false; return; }
+    if (!this.active) { this.tracker.reset(); this.recent.length = 0; }
+    this.active = true;
+    this.tracker.push(time, this.pos, this.quat);
+    // remember recent hand velocities: people slow their hand while letting go of a toss
+    this.recent.push({ t: time, v: this.tracker.vel.clone() });
+    while (this.recent.length && time - this.recent[0].t > 0.12) this.recent.shift();
+    this.marker.visible = true;
+    this.marker.position.copy(this.pos); this.marker.quaternion.copy(this.quat);
+    this.ghost.visible = Serve.allowed && !Serve.held && !Serve.easy();
+  },
+};
+
+// ---------------------------------------------------------------------
+//  Paddle ↔ ball continuous collision (called every physics sub-step)
+//  The ball's start/end positions are moved into the paddle's local frame at the
+//  start/end of the sub-step, so both ball AND paddle motion are swept. Then we find
+//  the exact moment the ball surface touches the blade face.
+// ---------------------------------------------------------------------
+const _P0 = V3(), _P1 = V3(), _Pt = V3(), _Q0 = new THREE.Quaternion(), _Q1 = new THREE.Quaternion(), _Qt = new THREE.Quaternion(), _Qi = new THREE.Quaternion();
+const _L0 = V3(), _L1 = V3(), _Lc = V3(), _n = V3(), _contact = V3(), _vp = V3(), _rel = V3(), _arm = V3();
+function paddleCollide(ball, a0, a1) {
+  const pd = PlayerPaddle, b = ball.body, C = CONFIG.paddle;
+  pd.subPose(a0, _P0, _Q0); pd.subPose(a1, _P1, _Q1);
+  _L0.copy(b.prev).sub(_P0).applyQuaternion(_Qi.copy(_Q0).invert());
+  _L1.copy(b.p).sub(_P1).applyQuaternion(_Qi.copy(_Q1).invert());
+  if (_L0.lengthSq() > 0.36 && _L1.lengthSq() > 0.36) return false;   // far away: skip
+  const Rr = BALL_R + C.halfThickness;
+  let side = 0, t = 0;
+  if (_L0.z >= Rr) side = 1; else if (_L0.z <= -Rr) side = -1;
+  if (side !== 0) {
+    const d0 = side * _L0.z, d1 = side * _L1.z;
+    if (d1 >= Rr) { ball.paddleSide = side; return false; }
+    t = (d0 - Rr) / (d0 - d1);
+  } else {
+    side = ball.paddleSide || (_L0.z >= 0 ? 1 : -1);    // started overlapping: trust the side it came from
+  }
+  _Lc.lerpVectors(_L0, _L1, t);
+  const ex = _Lc.x / (C.halfWidth + BALL_R * 0.4), ey = _Lc.y / (C.halfHeight + BALL_R * 0.4);
+  if (ex * ex + ey * ey > 1) { if (Math.abs(_L1.z) >= Rr) ball.paddleSide = _L1.z > 0 ? 1 : -1; return false; }
+  // Contact pose at time t
+  _Pt.lerpVectors(_P0, _P1, t); _Qt.slerpQuaternions(_Q0, _Q1, t);
+  _n.set(0, 0, side).applyQuaternion(_Qt);
+  _contact.set(_Lc.x, _Lc.y, side * Rr).applyQuaternion(_Qt).add(_Pt);
+  // Paddle velocity at the contact point = linear + angular × arm
+  _arm.subVectors(_contact, _Pt);
+  _vp.crossVectors(pd.angVel, _arm).add(pd.vel).multiplyScalar(C.hitPower);
+  _rel.copy(b.v).sub(_vp);
+  const vn = _rel.dot(_n);
+  if (vn >= -0.05) return false;                // separating: no hit
+  bounceOff(_rel, b.w, _n, C.bounce, C.grip, C.spinStrength);
+  b.v.copy(_rel).add(_vp);
+  clampBall(b.v, b.w);
+  b.p.copy(_contact).addScaledVector(_n, 0.0015);
+  b.prev.copy(b.p);
+  ball.paddleSide = side;
+  ball.lastHitBy = 'player';
+  const impact = -vn;
+  if (Game.state === 'play' && Game.mode) applyAimAssist(ball, Game.mode.aimKind ? Game.mode.aimKind(ball) : null);
+  Game.pushPaddleEvent(ball, 'player', impact, b.v.length());
+  return true;
+}
+
+// =====================================================================
+//  10. SERVING — real toss with the ball hand, or "easy serve" drop
+// =====================================================================
+const _sp = V3();
+const Serve = {
+  allowed: false, held: null, hint: '',
+  easy() { return S.easyServe || !renderer.xr.isPresenting; },
+  enable(hint) { this.allowed = true; this.hint = hint || ''; },
+  disable() {
+    this.allowed = false;
+    if (this.held) { Balls.kill(this.held); this.held = null; }
+  },
+  update() {
+    if (!this.allowed) return;
+    if (this.held) {
+      const c = Input.ballCtrl();
+      if (!c || !OffHand.active) { Balls.kill(this.held); this.held = null; return; }
+      Balls.hold(this.held, OffHand.ballPos(_sp));
+      if (!c.held[BTN.TRIGGER]) {          // released → toss
+        const v = OffHand.tossVelocity(_sp).multiplyScalar(CONFIG.serve.tossMultiplier);
+        if (v.length() > CONFIG.serve.maxTossSpeed) v.setLength(CONFIG.serve.maxTossSpeed);
+        const ball = this.held; this.held = null; this.allowed = false;
+        Balls.launch(ball, ball.body.p, v, null);
+        ball.tag = 'serve';
+        Sfx.toss(ball.body.p);
+        Game.mode.onServeBall(ball);
+      }
+      return;
+    }
+    if (renderer.xr.isPresenting) {
+      if (this.easy()) { if (Input.anyDown(BTN.TRIGGER)) this.drop(); }
+      else {
+        const c = Input.ballCtrl();
+        if (c && c.down[BTN.TRIGGER] && OffHand.active) { this.held = Balls.spawn(); Balls.hold(this.held, OffHand.ballPos(_sp)); }
+        else if (Input.paddleCtrl() && Input.paddleCtrl().down[BTN.TRIGGER] && !c) this.drop();   // no ball hand connected
+      }
+    } else if (Desktop.serveRequest) this.drop();
+  },
+  // Easy serve: ball pops up just behind your end line, on your paddle side.
+  drop() {
+    const pos = _sp;
+    if (renderer.xr.isPresenting) {
+      const head = camera.getWorldPosition(V3());
+      const side = S.paddleHand === 'left' ? -1 : 1;
+      pos.set(clamp(head.x + side * 0.22, -0.7, 0.7), TBL.y + CONFIG.serve.easyDropHeight, TBL.hl + 0.12);
+    } else {
+      pos.set(clamp(PlayerPaddle.cur.pos.x, -0.6, 0.6), TBL.y + CONFIG.serve.easyDropHeight - 0.03, TBL.hl + 0.1);
+    }
+    const ball = Balls.spawn();
+    Balls.launch(ball, pos, V3().set(0, CONFIG.serve.easyTossUp, 0), null);
+    ball.tag = 'serve';
+    this.allowed = false;
+    Sfx.toss(pos);
+    Game.mode.onServeBall(ball);
+  },
+};
+// =====================================================================
+//  11. UI — floating canvas panels (menus, HUD, banner) + laser pointers
+// =====================================================================
+const FONT = '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+const COL = { cyan: '#2ff3ff', pink: '#ff2bd6', yellow: '#ffe94a', white: '#f2fbff', dim: '#8f86b8', red: '#ff4d6d', green: '#5dffa0' };
+
+class CanvasPanel {
+  constructor(pxW, pxH, worldW) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = pxW; this.canvas.height = pxH;
+    this.ctx = this.canvas.getContext('2d');
+    this.tex = new THREE.CanvasTexture(this.canvas);
+    this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.tex.anisotropy = 4;
+    this.mat = new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, toneMapped: false, fog: false, depthWrite: false });
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(worldW, worldW * pxH / pxW), this.mat);
+    this.mesh.renderOrder = 20;
+    this.w = pxW; this.h = pxH; this.buttons = [];
+    scene.add(this.mesh);
+  }
+  commit() { this.tex.needsUpdate = true; }
+  pick(uv) {
+    const x = uv.x * this.w, y = (1 - uv.y) * this.h;
+    for (const b of this.buttons) if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b;
+    return null;
+  }
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath(); g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+function glowText(g, text, x, y, size, color, align = 'center', weight = 800, blur = 18) {
+  g.font = `${weight} ${size}px ${FONT}`; g.textAlign = align; g.textBaseline = 'middle';
+  g.shadowColor = color; g.shadowBlur = blur; g.fillStyle = color; g.fillText(text, x, y);
+  g.shadowBlur = 0;
+}
+function plainText(g, text, x, y, size, color, align = 'center', weight = 600) {
+  g.font = `${weight} ${size}px ${FONT}`; g.textAlign = align; g.textBaseline = 'middle';
+  g.fillStyle = color; g.fillText(text, x, y);
+}
+function panelBg(g, w, h, accent, alpha = 0.9) {
+  g.clearRect(0, 0, w, h);
+  roundRect(g, 10, 10, w - 20, h - 20, 36);
+  g.fillStyle = `rgba(9,3,26,${alpha})`; g.fill();
+  g.shadowColor = accent; g.shadowBlur = 24; g.lineWidth = 5; g.strokeStyle = accent; g.stroke();
+  g.shadowBlur = 0;
+}
+function drawHeart(g, x, y, s, color, filled) {
+  g.save(); g.translate(x, y); g.scale(s / 32, s / 32);
+  g.beginPath(); g.moveTo(0, 10);
+  g.bezierCurveTo(-30, -10, -14, -30, 0, -14); g.bezierCurveTo(14, -30, 30, -10, 0, 10); g.closePath();
+  g.shadowColor = color; g.shadowBlur = filled ? 14 : 0;
+  if (filled) { g.fillStyle = color; g.fill(); } else { g.lineWidth = 3; g.strokeStyle = color; g.stroke(); }
+  g.restore();
+}
+
+// ---------------------------------------------------------------------
+//  Menu system: one big panel, many screens. Buttons are hit-tested by uv.
+// ---------------------------------------------------------------------
+const Menu = {
+  visible: false, screen: 'main', data: null, hoverId: null, backTo: 'main',
+  init() {
+    this.panel = new CanvasPanel(1024, 1024, 0.92);
+    this.panel.mesh.visible = false;
+  },
+  show(screen, data = null) {
+    this.screen = screen; this.data = data; this.visible = true; this.hoverId = null;
+    this.panel.mesh.visible = true;
+    this.place();
+    this.render();
+  },
+  hide() { this.visible = false; this.panel.mesh.visible = false; Pointers.hideAll(); },
+  place() {
+    const m = this.panel.mesh;
+    if (renderer.xr.isPresenting) {
+      // float in front of the player, facing them
+      const head = camera.getWorldPosition(V3());
+      const fwd = camera.getWorldDirection(V3()); fwd.y = 0;
+      if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1); fwd.normalize();
+      m.position.copy(head).addScaledVector(fwd, 0.95); m.position.y = clamp(head.y - 0.18, 0.9, 2.0);
+      m.lookAt(head.x, m.position.y, head.z);
+    } else {
+      m.position.set(0, TBL.y + 0.66, TBL.hl - 0.12);
+      m.rotation.set(-0.2, 0, 0);
+    }
+  },
+  setHover(id) {
+    if (id === this.hoverId) return;
+    this.hoverId = id;
+    if (id) Sfx.hover();
+    this.render();
+  },
+  click(btn) {
+    if (!btn || !btn.action) return;
+    Sfx.click();
+    btn.action();
+  },
+  render() {
+    const p = this.panel, g = p.ctx;
+    p.buttons.length = 0;
+    panelBg(g, p.w, p.h, this.screen === 'gameover' || this.screen === 'pause' ? COL.pink : COL.cyan);
+    const fn = SCREENS[this.screen];
+    if (fn) fn(this.ui);
+    p.commit();
+  },
+  ui: {
+    title(text, y = 92, size = 78, color = COL.pink) { glowText(Menu.panel.ctx, text, 512, y, size, color, 'center', 900, 26); },
+    text(text, x, y, size = 30, color = COL.white, align = 'center', weight = 600) { plainText(Menu.panel.ctx, text, x, y, size, color, align, weight); },
+    glow(text, x, y, size, color, align = 'center') { glowText(Menu.panel.ctx, text, x, y, size, color, align); },
+    button(id, x, y, w, h, label, action, o = {}) {
+      const g = Menu.panel.ctx, hover = Menu.hoverId === id, accent = o.color || COL.cyan;
+      Menu.panel.buttons.push({ id, x, y, w, h, action });
+      roundRect(g, x, y, w, h, Math.min(22, h / 2));
+      if (hover || o.selected) {
+        g.shadowColor = accent; g.shadowBlur = hover ? 26 : 12;
+        g.fillStyle = hover ? accent : 'rgba(47,243,255,0.22)'; g.fill(); g.shadowBlur = 0;
+      } else { g.fillStyle = 'rgba(30,14,70,0.85)'; g.fill(); }
+      g.lineWidth = 3; g.strokeStyle = accent; g.stroke();
+      const size = o.size || Math.min(40, h * 0.42);
+      plainText(g, label, x + w / 2, y + h / 2 + (o.sub ? -11 : 1), size, hover ? '#0a0320' : COL.white, 'center', 800);
+      if (o.sub) plainText(g, o.sub, x + w / 2, y + h / 2 + 22, 22, hover ? '#24104a' : COL.dim, 'center', 600);
+    },
+  },
+};
+
+const isVR = () => renderer.xr.isPresenting;
+const diffLabel = () => CONFIG.ai[S.aiDifficulty].label;
+
+const SCREENS = {
+  main(ui) {
+    ui.title('NEON PONG', 100, 100);
+    ui.glow('VR TABLE TENNIS', 512, 172, 30, COL.cyan);
+    const x = 192, w = 640, h = 84;
+    ui.button('wall', x, 225, w, h, 'PRACTICE WALL', () => Game.start('wall'), { sub: 'Endless rally vs a folded table' });
+    ui.button('targets', x, 325, w, h, 'TARGET CHALLENGE', () => Game.start('targets'), { sub: 'Ball machine · 3 lives · combos' });
+    ui.button('vsai', x, 425, w, h, 'VS AI MATCH', () => Menu.show('vsSetup'), { sub: `${diffLabel()} · Best of ${S.bestOf}`, color: COL.pink });
+    ui.button('time', x, 525, w, h, 'TIME ATTACK', () => Game.start('timeattack'), { sub: '60 seconds · hit every target' });
+    ui.button('scores', x, 640, 310, 76, 'HIGH SCORES', () => Menu.show('scores'));
+    ui.button('settings', x + 330, 640, 310, 76, 'SETTINGS', () => { Menu.backTo = 'main'; Menu.show('settings'); });
+    ui.button('howto', x, 736, w, 70, 'HOW TO PLAY', () => Menu.show('tutorial'));
+    ui.text(`Paddle: ${S.paddleHand.toUpperCase()} hand  ·  Aim assist: ${CONFIG.aimAssist.names[S.aimAssist]}  ·  Serve: ${S.easyServe ? 'Easy' : 'Real toss'}`, 512, 860, 25, COL.dim);
+    ui.text(isVR() ? 'Point the laser and pull the TRIGGER' : 'Click a button · keys 1-4 start a mode', 512, 910, 26, COL.cyan);
+  },
+
+  vsSetup(ui) {
+    ui.title('VS AI MATCH', 96, 80);
+    ui.text('DIFFICULTY', 512, 190, 32, COL.cyan, 'center', 800);
+    AI_LEVELS.forEach((lvl, i) => {
+      ui.button('d' + lvl, 92 + i * 215, 225, 195, 90, CONFIG.ai[lvl].label, () => { S.aiDifficulty = lvl; Save.save(); Menu.render(); },
+        { selected: S.aiDifficulty === lvl, color: i < 2 ? COL.cyan : COL.pink, size: 34 });
+    });
+    const desc = { easy: 'Slow balls, lots of mistakes', medium: 'Steady rallies, some spin', hard: 'Fast, spinny, smart placement', pro: 'Smashes, heavy spin, corners' };
+    ui.text(desc[S.aiDifficulty], 512, 350, 28, COL.dim);
+    ui.text('MATCH LENGTH', 512, 430, 32, COL.cyan, 'center', 800);
+    ui.button('bo3', 222, 465, 270, 86, 'BEST OF 3', () => { S.bestOf = 3; Save.save(); Menu.render(); }, { selected: S.bestOf === 3 });
+    ui.button('bo5', 532, 465, 270, 86, 'BEST OF 5', () => { S.bestOf = 5; Save.save(); Menu.render(); }, { selected: S.bestOf === 5 });
+    ui.text('Games to 11, win by 2 · serve changes every 2 points', 512, 595, 26, COL.dim);
+    const rec = Save.scores.vsai[S.aiDifficulty];
+    ui.text(`Your record vs ${diffLabel()}: ${rec.w} W – ${rec.l} L`, 512, 640, 28, COL.yellow);
+    ui.button('startvs', 192, 700, 640, 100, 'START MATCH', () => Game.start('vsai'), { color: COL.pink, size: 44 });
+    ui.button('back', 342, 840, 340, 76, 'BACK', () => Menu.show('main'));
+  },
+
+  settings(ui) {
+    ui.title('SETTINGS', 78, 66);
+    const rows = [
+      ['Paddle hand', S.paddleHand === 'left' ? 'LEFT' : 'RIGHT', () => setSetting('paddleHand', S.paddleHand === 'left' ? 'right' : 'left'), null],
+      ['Paddle angle', `${S.paddleAngle}°`, () => setSetting('paddleAngle', clamp(S.paddleAngle + 5, -30, 90)), () => setSetting('paddleAngle', clamp(S.paddleAngle - 5, -30, 90))],
+      ['Table height', `${Math.round((CONFIG.table.height + S.tableOffset) * 100)} cm`, () => setSetting('tableOffset', clamp(+(S.tableOffset + 0.01).toFixed(2), -0.15, 0.15)), () => setSetting('tableOffset', clamp(+(S.tableOffset - 0.01).toFixed(2), -0.15, 0.15))],
+      ['Aim assist', CONFIG.aimAssist.names[S.aimAssist], () => setSetting('aimAssist', Math.min(3, S.aimAssist + 1)), () => setSetting('aimAssist', Math.max(0, S.aimAssist - 1))],
+      ['AI difficulty', diffLabel(), () => setSetting('aiDifficulty', AI_LEVELS[Math.min(3, AI_LEVELS.indexOf(S.aiDifficulty) + 1)]), () => setSetting('aiDifficulty', AI_LEVELS[Math.max(0, AI_LEVELS.indexOf(S.aiDifficulty) - 1)])],
+      ['Match length', `BEST OF ${S.bestOf}`, () => setSetting('bestOf', S.bestOf === 3 ? 5 : 3), null],
+      ['Easy serve', S.easyServe ? 'ON' : 'OFF', () => setSetting('easyServe', !S.easyServe), null],
+      ['Music', S.music ? 'ON' : 'OFF', () => setSetting('music', !S.music), null],
+      ['Music volume', `${Math.round(S.musicVolume * 100)}%`, () => setSetting('musicVolume', clamp(+(S.musicVolume + 0.1).toFixed(1), 0, 1)), () => setSetting('musicVolume', clamp(+(S.musicVolume - 0.1).toFixed(1), 0, 1))],
+      ['Sound volume', `${Math.round(S.sfxVolume * 100)}%`, () => setSetting('sfxVolume', clamp(+(S.sfxVolume + 0.1).toFixed(1), 0, 1)), () => setSetting('sfxVolume', clamp(+(S.sfxVolume - 0.1).toFixed(1), 0, 1))],
+    ];
+    const y0 = 136, rh = 64;
+    rows.forEach(([label, value, inc, dec], i) => {
+      const y = y0 + i * rh;
+      ui.text(label, 70, y + 26, 31, COL.white, 'left', 700);
+      if (dec) {
+        ui.button('dec' + i, 520, y, 70, 52, '–', dec, { size: 40 });
+        ui.glow(value, 720, y + 26, 32, COL.yellow);
+        ui.button('inc' + i, 850, y, 70, 52, '+', inc, { size: 40 });
+      } else {
+        ui.button('tog' + i, 560, y, 320, 52, value, inc, { size: 30, selected: value === 'ON' });
+      }
+    });
+    const yb = y0 + rows.length * rh + 8;
+    if (isVR()) ui.button('sethand', 70, yb, 430, 62, 'SET TABLE TO MY HAND', () => setTableFromHand(), { size: 26, sub: '' });
+    else ui.text('Table height: VR has a "set to my hand" button', 285, yb + 31, 22, COL.dim);
+    ui.button('reset', 524, yb, 400, 62, 'RESET SETTINGS', () => { Object.assign(S, DEFAULT_SETTINGS); applyAllSettings(); Menu.render(); }, { size: 26, color: COL.pink });
+    ui.button('back', 342, yb + 84, 340, 72, 'BACK', () => Menu.show(Menu.backTo));
+  },
+
+  scores(ui) {
+    ui.title('HIGH SCORES', 88, 72);
+    const block = (x, y, title, list, unit) => {
+      ui.glow(title, x + 200, y, 30, COL.cyan);
+      if (!list.length) ui.text('— no scores yet —', x + 200, y + 60, 26, COL.dim);
+      list.forEach((e, i) => {
+        ui.text(`${i + 1}.`, x + 40, y + 52 + i * 42, 28, COL.dim, 'left', 700);
+        ui.text(`${e.score} ${unit}`, x + 90, y + 52 + i * 42, 30, i === 0 ? COL.yellow : COL.white, 'left', 800);
+        ui.text(e.date || '', x + 370, y + 52 + i * 42, 20, COL.dim, 'right', 500);
+      });
+    };
+    block(62, 175, 'PRACTICE WALL', Save.scores.wall, 'rally');
+    block(522, 175, 'TARGET CHALLENGE', Save.scores.targets, 'pts');
+    block(62, 480, 'TIME ATTACK', Save.scores.timeattack, 'targets');
+    ui.glow('VS AI RECORD', 722, 480, 30, COL.pink);
+    AI_LEVELS.forEach((lvl, i) => {
+      const r = Save.scores.vsai[lvl];
+      ui.text(CONFIG.ai[lvl].label, 582, 532 + i * 42, 28, COL.white, 'left', 700);
+      ui.text(`${r.w} W – ${r.l} L`, 882, 532 + i * 42, 28, r.w > 0 ? COL.green : COL.dim, 'right', 800);
+    });
+    ui.button('back', 342, 850, 340, 80, 'BACK', () => Menu.show('main'));
+  },
+
+  tutorial(ui) {
+    ui.title('HOW TO PLAY', 84, 70);
+    const vr = [
+      ['PADDLE', `Held in your ${S.paddleHand.toUpperCase()} hand (change it in Settings).`],
+      ['SERVE', 'Hold TRIGGER on your other hand to grab a ball,'],
+      ['', 'toss it up by letting go of the trigger, then hit it.'],
+      ['EASY SERVE', 'Settings → Easy serve: trigger drops a ball for you.'],
+      ['HIT', 'Swing through the ball: faster swing = faster ball.'],
+      ['SPIN', 'Brush up = topspin (dips), brush down = backspin.'],
+      ['PAUSE', 'Press B or Y.'],
+      ['RECENTER', 'Press A or X to snap back to your end of the table.'],
+      ['MENUS', 'Point the laser and pull the trigger.'],
+    ];
+    const desk = [
+      ['PADDLE', 'Move the mouse to move the paddle.'],
+      ['SWING', 'Left click or SPACE to swing through the ball.'],
+      ['SERVE', 'When it says "serve", click: a ball pops up.'],
+      ['', 'Click again as it drops to hit it.'],
+      ['AIM', 'Paddle position steers: hit from the side to angle it.'],
+      ['PAUSE', 'Esc or P.   Main menu: M.'],
+      ['MODES', 'Keys 1-4 start a mode from the main menu.'],
+      ['NOTE', 'Desktop mode is for testing — play in VR!'],
+      ['', 'Aim assist is set to High in desktop mode.'],
+    ];
+    (isVR() ? vr : desk).forEach(([k, v], i) => {
+      const y = 175 + i * 68;
+      if (k) ui.text(k, 70, y, 28, COL.cyan, 'left', 800);
+      ui.text(v, 290, y, 27, COL.white, 'left', 500);
+    });
+    ui.button('gotit', 262, 820, 500, 96, 'GOT IT!', () => { Save.tutorialSeen = true; Save.save(); Menu.show('main'); }, { color: COL.pink, size: 44 });
+  },
+
+  pause(ui) {
+    ui.title('PAUSED', 110, 92);
+    ui.text(Game.mode ? Game.mode.name : '', 512, 190, 32, COL.cyan, 'center', 800);
+    const x = 232, w = 560;
+    ui.button('resume', x, 250, w, 96, 'RESUME', () => Game.resume(), { color: COL.pink, size: 44 });
+    ui.button('restart', x, 370, w, 84, 'RESTART', () => Game.start(Game.modeId));
+    ui.button('recenter', x, 474, w, 84, 'RECENTER', () => { recenter(); Game.resume(); }, { sub: isVR() ? 'or press A / X any time' : 'VR only' });
+    ui.button('settings', x, 578, w, 84, 'SETTINGS', () => { Menu.backTo = 'pause'; Menu.show('settings'); });
+    ui.button('menu', x, 682, w, 84, 'MAIN MENU', () => Game.toMenu());
+    ui.text(isVR() ? 'B / Y also resumes' : 'Esc / P also resumes', 512, 830, 26, COL.dim);
+  },
+
+  gameover(ui, d) {
+    d = d || Menu.data || {};
+    ui.title(d.title || 'GAME OVER', 120, 92, d.win === false ? COL.red : COL.pink);
+    if (d.lines) d.lines.forEach((l, i) => ui.glow(l, 512, 250 + i * 70, i === 0 ? 56 : 36, i === 0 ? COL.white : COL.cyan));
+    if (d.note) ui.glow(d.note, 512, 250 + (d.lines ? d.lines.length : 0) * 70 + 20, 40, COL.yellow);
+    ui.button('again', 232, 620, 560, 100, 'PLAY AGAIN', () => Game.start(Game.modeId), { color: COL.pink, size: 44 });
+    ui.button('menu', 232, 745, 560, 86, 'MAIN MENU', () => Game.toMenu());
+  },
+};
+// Screens take (ui, data)
+for (const k in SCREENS) { const f = SCREENS[k]; SCREENS[k] = (ui) => f(ui, Menu.data); }
+
+function setSetting(key, value) {
+  S[key] = value;
+  Save.save();
+  applyAllSettings();
+  Menu.render();
+}
+function applyAllSettings() {
+  PlayerPaddle.updateGripOffset();
+  layoutWorld();
+  Sfx.applyVolumes();
+  if (S.music && Sfx.ctx && !Music.playing) Music.start();
+  if (!S.music && Music.playing) Music.stop();
+  Save.save();
+}
+function setTableFromHand() {
+  const c = Input.paddleCtrl() || Input.ballCtrl();
+  if (!c) return;
+  const p = c.grip.getWorldPosition(V3());
+  S.tableOffset = clamp(+(p.y - CONFIG.table.height).toFixed(2), -0.15, 0.15);
+  Save.save(); applyAllSettings(); Menu.render();
+}
+
+// ---------------------------------------------------------------------
+//  HUD (scoreboard) and banner messages
+// ---------------------------------------------------------------------
+const HUD = {
+  key: '',
+  init() { this.panel = new CanvasPanel(1024, 360, 2.0); this.panel.mesh.visible = false; },
+  place(wallMode) {
+    const m = this.panel.mesh;
+    if (wallMode) { m.position.set(-1.45, TBL.y + 0.85, -0.2); m.rotation.set(0, 0.55, 0); m.scale.setScalar(0.7); }
+    else { m.position.set(0, TBL.y + 1.35, -TBL.hl - 1.35); m.rotation.set(0.08, 0, 0); m.scale.setScalar(1); }
+  },
+  show(on) { this.panel.mesh.visible = on; if (!on) this.key = ''; },
+  set(info) {
+    const key = JSON.stringify(info);
+    if (key === this.key) return;
+    this.key = key;
+    const p = this.panel, g = p.ctx;
+    panelBg(g, p.w, p.h, COL.pink, 0.72);
+    glowText(g, info.title || '', 512, 50, 32, COL.cyan, 'center', 800, 12);
+    if (info.scores) {
+      const [a, b] = info.scores;
+      plainText(g, 'YOU', 300, 100, 34, COL.cyan, 'center', 800);
+      plainText(g, 'AI', 724, 100, 34, COL.pink, 'center', 800);
+      if (info.serving) glowText(g, '●', info.serving === 'player' ? 230 : 784, 100, 30, COL.yellow, 'center', 900, 10);
+      glowText(g, String(a), 300, 192, 120, COL.white, 'center', 900, 22);
+      glowText(g, ':', 512, 186, 90, COL.dim, 'center', 900, 0);
+      glowText(g, String(b), 724, 192, 120, COL.white, 'center', 900, 22);
+    } else {
+      if (info.main !== undefined) glowText(g, String(info.main), 512, 170, info.mainSize || 104, COL.white, 'center', 900, 22);
+      if (info.mainLabel) plainText(g, info.mainLabel, 512, 96, 28, COL.dim, 'center', 700);
+    }
+    if (info.left) plainText(g, info.left, 70, 170, 38, COL.cyan, 'left', 800);
+    if (info.right) plainText(g, info.right, 954, 170, 38, COL.yellow, 'right', 800);
+    if (info.lives !== undefined) for (let i = 0; i < CONFIG.targets.lives; i++) drawHeart(g, 90 + i * 64, 175, 48, COL.red, i < info.lives);
+    if (info.sub) glowText(g, info.sub, 512, 300, 34, COL.yellow, 'center', 700, 10);
+    p.commit();
+  },
+};
+
+const Banner = {
+  t: 0, dur: 0,
+  init() { this.panel = new CanvasPanel(1024, 200, 1.5); this.panel.mesh.visible = false; this.panel.mesh.renderOrder = 25; },
+  show(text, color = COL.white, dur = 1.5, sub = '') {
+    const p = this.panel, g = p.ctx;
+    g.clearRect(0, 0, p.w, p.h);
+    const grad = g.createLinearGradient(0, 0, p.w, 0);
+    grad.addColorStop(0, 'rgba(9,3,26,0)'); grad.addColorStop(0.2, 'rgba(9,3,26,0.8)'); grad.addColorStop(0.8, 'rgba(9,3,26,0.8)'); grad.addColorStop(1, 'rgba(9,3,26,0)');
+    g.fillStyle = grad; g.fillRect(0, 20, p.w, 160);
+    glowText(g, text, 512, sub ? 85 : 100, text.length > 16 ? 70 : 92, color, 'center', 900, 28);
+    if (sub) plainText(g, sub, 512, 152, 34, COL.white, 'center', 600);
+    p.commit();
+    this.t = 0; this.dur = dur; p.mesh.visible = true;
+    const m = p.mesh;
+    if (ENV.folded) m.position.set(0, TBL.y + 0.75, 0.45); else m.position.set(0, TBL.y + 0.62, -0.75);
+  },
+  update(dt, camPos) {
+    if (!this.panel.mesh.visible) return;
+    this.t += dt;
+    const k = this.t < 0.12 ? this.t / 0.12 : (this.t > this.dur ? 1 - (this.t - this.dur) / 0.35 : 1);
+    if (k <= 0) { this.panel.mesh.visible = false; return; }
+    this.panel.mat.opacity = k;
+    this.panel.mesh.lookAt(camPos.x, this.panel.mesh.position.y, camPos.z);
+  },
+};
+
+// ---------------------------------------------------------------------
+//  Laser pointers (VR) + mouse picking (desktop) for menus
+// ---------------------------------------------------------------------
+const Pointers = {
+  ray: new THREE.Raycaster(),
+  init() {
+    const geo = new THREE.BoxGeometry(0.0035, 0.0035, 1); geo.translate(0, 0, -0.5);
+    const cursorGeo = new THREE.RingGeometry(0.007, 0.013, 24);
+    for (const c of Input.controllers) {
+      c.laser = new THREE.Mesh(geo, additive(0x2ff3ff, 0.85));
+      c.laser.visible = false; c.ray.add(c.laser);
+      c.cursor = new THREE.Mesh(cursorGeo, neon(0xffffff));
+      c.cursor.visible = false; c.cursor.renderOrder = 30; scene.add(c.cursor);
+    }
+  },
+  hideAll() { for (const c of Input.controllers) { if (c.laser) c.laser.visible = false; if (c.cursor) c.cursor.visible = false; } },
+  _o: V3(), _d: V3(), _q: new THREE.Quaternion(),
+  update(camPos) {
+    if (!Menu.visible) { this.hideAll(); return; }
+    const target = Menu.panel.mesh;
+    let hoverBtn = null, clickBtn = null;
+    if (renderer.xr.isPresenting) {
+      for (const c of Input.controllers) {
+        if (!c.source || !c.ray.visible) { c.laser.visible = false; c.cursor.visible = false; continue; }
+        c.ray.getWorldPosition(this._o); c.ray.getWorldQuaternion(this._q);
+        this._d.set(0, 0, -1).applyQuaternion(this._q);
+        this.ray.set(this._o, this._d);
+        const hit = this.ray.intersectObject(target, false)[0];
+        c.laser.visible = true;
+        if (hit) {
+          c.laser.scale.z = hit.distance;
+          c.cursor.visible = true; c.cursor.position.copy(hit.point); c.cursor.lookAt(camPos);
+          const b = Menu.panel.pick(hit.uv);
+          if (b) { hoverBtn = hoverBtn || b; if (c.down[BTN.TRIGGER]) clickBtn = b; }
+        } else { c.laser.scale.z = 1.5; c.cursor.visible = false; }
+      }
+    } else {
+      this.ray.setFromCamera(Desktop.mouse, camera);
+      const hit = this.ray.intersectObject(target, false)[0];
+      if (hit) { hoverBtn = Menu.panel.pick(hit.uv); if (Desktop.click && hoverBtn) clickBtn = hoverBtn; }
+    }
+    Menu.setHover(hoverBtn ? hoverBtn.id : null);
+    if (clickBtn) Menu.click(clickBtn);
+  },
+};
+// =====================================================================
+//  12. TARGETS + BALL MACHINE
+// =====================================================================
+const TargetField = {
+  list: [],
+  init() {
+    const disc = new THREE.CircleGeometry(1, 40); disc.rotateX(-Math.PI / 2);
+    const ring = new THREE.RingGeometry(0.8, 1, 48); ring.rotateX(-Math.PI / 2);
+    const inner = new THREE.RingGeometry(0.28, 0.4, 32); inner.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 3; i++) {
+      const g = new THREE.Group();
+      const color = i === 1 ? 0xff2bd6 : 0x5dffa0;
+      g.add(new THREE.Mesh(disc, additive(color, 0.25)));
+      g.add(new THREE.Mesh(ring, additive(color, 1)));
+      g.add(new THREE.Mesh(inner, additive(0xffffff, 0.8)));
+      const halo = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2), additive(color, 0.4, radialTex)); halo.rotation.x = -Math.PI / 2; halo.position.y = -0.001; g.add(halo);
+      g.visible = false; g.renderOrder = 3;
+      scene.add(g);
+      this.list.push({ g, color: new THREE.Color(color), active: false, r: 0.15, x: 0, z: 0, baseX: 0, amp: 0, speed: 0, phase: 0, t: 0, pop: 0 });
+    }
+  },
+  reset() { for (const t of this.list) { t.active = false; t.g.visible = false; } },
+  activeCount() { return this.list.filter(t => t.active).length; },
+  spawn(radius, moveSpeed = 0) {
+    const t = this.list.find(x => !x.active);
+    if (!t) return null;
+    const mx = TBL.hw - radius - 0.03;
+    let x = 0, z = 0;
+    for (let tries = 0; tries < 30; tries++) {
+      x = rand(-mx, mx); z = rand(-TBL.hl + radius + 0.05, -0.28 - radius);
+      if (this.list.every(o => !o.active || Math.hypot(o.x - x, o.z - z) > o.r + radius + 0.08)) break;
+    }
+    Object.assign(t, { active: true, r: radius, x, z, baseX: x, t: 0, pop: 0, phase: Math.random() * 6.28, speed: moveSpeed });
+    t.amp = 0;
+    if (moveSpeed > 0) { t.baseX = clamp(x, -mx + 0.2, mx - 0.2); t.amp = Math.max(0, Math.min(0.25, mx - Math.abs(t.baseX))); }
+    t.g.visible = true;
+    t.g.scale.setScalar(0.001);
+    return t;
+  },
+  update(dt, time) {
+    for (const t of this.list) {
+      if (!t.active) continue;
+      t.t += dt; t.pop = Math.min(1, t.pop + dt * 4);
+      if (t.speed > 0) t.x = t.baseX + Math.sin(t.phase + time * t.speed * 3) * t.amp;
+      const pulse = 1 + Math.sin(time * 6 + t.phase) * 0.06;
+      t.g.scale.setScalar(t.r * smooth01(t.pop) * pulse);
+      t.g.position.set(t.x, TBL.y + 0.003, t.z);
+    }
+  },
+  check(p) {
+    for (const t of this.list) if (t.active && Math.hypot(p.x - t.x, p.z - t.z) <= t.r + BALL_R * 0.5) return t;
+    return null;
+  },
+  explode(t) {
+    const pos = V3().set(t.x, TBL.y + 0.02, t.z);
+    Particles.burst(pos, t.color, 40, 3.2, 0.7, 0.026, 3);
+    Particles.burst(pos, new THREE.Color(0xffffff), 14, 2, 0.4, 0.02, 2);
+    Rings.spawn(pos, t.color, t.r, t.r * 3.5, 0.5);
+    t.active = false; t.g.visible = false;
+  },
+};
+
+const Machine = {
+  init() {
+    const g = this.group = new THREE.Group();
+    const base = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.2, 0.3), new THREE.MeshLambertMaterial({ color: 0x1a1236 }));
+    base.position.y = -0.12; g.add(base);
+    const edge = new THREE.LineSegments(new THREE.EdgesGeometry(base.geometry), new THREE.LineBasicMaterial({ color: 0x2ff3ff }));
+    edge.position.copy(base.position); g.add(edge);
+    const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.03, 1, 8), new THREE.MeshLambertMaterial({ color: 0x241a40 }));
+    this.stand = stand; scene.add(stand);
+    this.head = new THREE.Group(); g.add(this.head);
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.09, 20, 14), new THREE.MeshLambertMaterial({ color: 0x2a1d55, emissive: 0x12062a }));
+    this.head.add(sphere);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.04, 0.18, 16, 1, true), new THREE.MeshLambertMaterial({ color: 0x3a2a70, side: THREE.DoubleSide }));
+    barrel.rotation.x = Math.PI / 2; barrel.position.z = 0.1; this.head.add(barrel);
+    const muzzleRing = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.006, 8, 24), neon(0xff2bd6));
+    muzzleRing.position.z = 0.19; this.head.add(muzzleRing);
+    this.eye = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.4), additive(0xff2bd6, 0.6, radialTex));
+    this.eye.position.z = 0.2; this.head.add(this.eye);
+    this.recoil = 0;
+    scene.add(g);
+    g.visible = false; stand.visible = false;
+  },
+  place() {
+    this.group.position.set(0, TBL.y + 0.24, -TBL.hl - 0.32);
+    const h = TBL.y + 0.02;
+    this.stand.scale.y = h; this.stand.position.set(0, h / 2, -TBL.hl - 0.32);
+  },
+  show(on) { this.group.visible = on; this.stand.visible = on; if (on) this.place(); },
+  muzzle(out) { return out.set(0, 0, 0.19).applyQuaternion(this.head.getWorldQuaternion(new THREE.Quaternion())).add(this.head.getWorldPosition(V3())); },
+  // Fire a ball that lands at `target` (on your side) with the given speed and spin.
+  fire(target, speed, spin) {
+    const center = this.head.getWorldPosition(V3());
+    const v = V3();
+    let T = clamp(Math.hypot(target.x - center.x, target.z - center.z) / speed, 0.25, 1.2);
+    solveShot(center, target, T, spin, v);
+    for (let k = 0; k < 6 && netClearance(center, v, spin) < 0.03; k++) { T *= 1.1; solveShot(center, target, T, spin, v); }
+    this.aim(v);
+    const from = V3().copy(v).normalize().multiplyScalar(0.19).add(center);
+    solveShot(from, target, T, spin, v);
+    const ball = Balls.spawn();
+    Balls.launch(ball, from, v, spin);
+    ball.lastHitBy = 'machine';
+    this.recoil = 1;
+    Sfx.machine(from);
+    Particles.burst(from, new THREE.Color(0xff2bd6), 8, 1.2, 0.25, 0.015, 0);
+    return ball;
+  },
+  aim(v) { this.head.lookAt(V3().copy(this.head.getWorldPosition(V3())).add(v)); },
+  update(dt, time) {
+    if (!this.group.visible) return;
+    this.recoil = Math.max(0, this.recoil - dt * 5);
+    this.head.position.z = -this.recoil * 0.05;
+    this.eye.material.opacity = 0.35 + 0.25 * Math.sin(time * 4) + this.recoil * 0.5;
+  },
+};
+
+// =====================================================================
+//  13. AI OPPONENT — human-like: reaction delay, misreads, mistakes, placement
+// =====================================================================
+const _aiTmp = V3(), _aiV = V3(), _aiW = V3(), _aiTarget = V3(), _aiM = new THREE.Matrix4(), _aiS = V3(), _aiH = V3();
+const AI = {
+  pos: V3(), state: 'idle', prof: CONFIG.ai.medium,
+  plan: { ball: null, hitTime: 0, hitPoint: V3(), done: true, miss: false },
+  reactLeft: 0, ball: null, swingTilt: 0, serveTimer: 0,
+  init() {
+    this.paddle = makePaddleMesh(0xff2bd6);
+    scene.add(this.paddle);
+    const body = this.body = new THREE.Group();
+    const dark = new THREE.MeshLambertMaterial({ color: 0x170a33, emissive: 0x0a0418 });
+    const lineMat = new THREE.LineBasicMaterial({ color: 0xff2bd6 });
+    const torsoGeo = new THREE.CylinderGeometry(0.19, 0.1, 0.55, 7);
+    const torso = new THREE.Mesh(torsoGeo, dark); body.add(torso);
+    body.add(new THREE.LineSegments(new THREE.EdgesGeometry(torsoGeo), lineMat));
+    const shoulders = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.05, 0.12), dark); shoulders.position.y = 0.25; body.add(shoulders);
+    const shoulderLines = new THREE.LineSegments(new THREE.EdgesGeometry(shoulders.geometry), lineMat);
+    shoulderLines.position.copy(shoulders.position); body.add(shoulderLines);
+    const core = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 8), neon(0xff2bd6)); core.position.set(0, 0.05, 0.12); body.add(core);
+    this.head = new THREE.Group();
+    const headGeo = new THREE.IcosahedronGeometry(0.13, 1);
+    this.head.add(new THREE.Mesh(headGeo, dark));
+    this.head.add(new THREE.LineSegments(new THREE.EdgesGeometry(headGeo), lineMat));
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.035, 0.02), neon(0x2ff3ff)); visor.position.set(0, 0.015, 0.12); this.head.add(visor);
+    const visorGlow = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.2), additive(0x2ff3ff, 0.5, radialTex)); visorGlow.position.set(0, 0.015, 0.135); this.head.add(visorGlow);
+    scene.add(body); scene.add(this.head);
+    this.armGeo = new THREE.BufferGeometry().setFromPoints([V3(), V3()]);
+    this.arm = new THREE.Line(this.armGeo, new THREE.LineBasicMaterial({ color: 0xff2bd6 }));
+    this.arm.frustumCulled = false; scene.add(this.arm);
+    this.pos.copy(this.restPos(0));
+    this.bodyX = 0;
+    this.show(false);
+  },
+  show(on) { this.paddle.visible = on; this.body.visible = on; this.head.visible = on; this.arm.visible = on; },
+  setProfile(level) { this.prof = CONFIG.ai[level] || CONFIG.ai.medium; },
+  restPos(x) { return _aiTmp.set(clamp(x, -0.5, 0.5), TBL.y + 0.2, -TBL.hl - 0.45); },
+  cancel() { this.state = 'idle'; this.plan.done = true; this.ball = null; },
+  // Called when the player hits the ball towards the AI.
+  onIncoming(ball) {
+    this.ball = ball; this.plan.done = true;
+    this.state = 'react';
+    const sp = ball.body.v.length();
+    this.reactLeft = this.prof.reaction * rand(0.85, 1.2) + Math.max(0, sp - 10) * 0.004;
+  },
+  makePlan() {
+    const ball = this.ball; if (!ball || ball.state !== 'live') { this.state = 'idle'; return; }
+    const pr = this.prof, b = ball.body;
+    PB.p.copy(b.p); PB.v.copy(b.v); PB.w.copy(b.w);
+    let t = 0, bounced = false, bounceT = 0, found = false;
+    const cb = (type, side) => {
+      if (type === 'table') { if (side === 'far') { if (bounced) found = 'double'; else { bounced = true; bounceT = t; } } }
+      else if (type === 'floor' || type === 'net') found = found || 'dead';
+    };
+    while (t < 2.4) {
+      PB.prev.copy(PB.p); integrate(PB.p, PB.v, PB.w, PRED_DT); t += PRED_DT;
+      collideEnv(PB, PRED_DT, cb);
+      if (found === 'dead' && !bounced) break;
+      if (bounced && (t - bounceT > 0.07)) {
+        const p = PB.p, desc = PB.v.y < 0;
+        const ok = (desc && (p.z < -TBL.hl + 0.4 || p.y < TBL.y + 0.2) && p.y < TBL.y + 0.85) || p.z < -TBL.hl - 0.3 || found === 'double';
+        if (ok) { found = true; break; }
+      }
+    }
+    if (found !== true || !bounced) { this.state = 'idle'; return; }   // ball is going out or into the net: let it go
+    const plan = this.plan;
+    plan.ball = ball; plan.done = false; plan.hitTime = Game.simTime + t;
+    plan.hitPoint.copy(PB.p);
+    plan.hitPoint.y = Math.max(plan.hitPoint.y, TBL.y + 0.02);
+    const sp = PB.v.length(), spin = PB.w.length();
+    let pMiss = pr.baseMiss + clamp((sp - pr.maxSpeed) / 6, 0, 0.8) + clamp((spin - pr.maxSpin) / 500, 0, 0.5);
+    plan.miss = Math.random() < pMiss;
+    // misread: small error in where it puts the paddle (grows with ball speed)
+    const noise = pr.readNoise * (0.6 + sp / 10);
+    plan.aim = V3().set(gauss() * noise, gauss() * noise * 0.6, gauss() * noise * 0.5);
+    if (plan.miss) plan.aim.add(V3().set(rand(0.2, 0.35) * (Math.random() < 0.5 ? -1 : 1), rand(-0.12, 0.12), rand(0.1, 0.25)));
+    this.state = 'track';
+  },
+  update(dt) {
+    const pr = this.prof, now = Game.simTime;
+    let target = _aiTarget;
+    let maxSpeed = pr.moveSpeed;
+    if (this.state === 'react') {
+      this.reactLeft -= dt;
+      if (this.ball) target.copy(this.restPos(this.ball.body.p.x * 0.4)); else target.copy(this.restPos(0));
+      if (this.reactLeft <= 0) this.makePlan();
+    }
+    if (this.state === 'track') {
+      const plan = this.plan, tt = plan.hitTime - now, swing = 0.16;
+      target.copy(plan.hitPoint).add(plan.aim);
+      if (tt > swing) { target.z -= 0.22; target.y -= 0.06; }                        // backswing
+      else if (tt > 0) { const k = 1 - tt / swing; target.z -= 0.22 * (1 - k); target.y -= 0.06 * (1 - k); maxSpeed = 7; }
+      else { target.z += 0.18; target.y += 0.1; maxSpeed = 5; }                        // follow-through
+      this.swingTilt = tt < swing ? 1 : 0;
+    } else if (this.state === 'recover' || this.state === 'idle') {
+      target.copy(this.restPos(this.ball && this.ball.state === 'live' ? this.ball.body.p.x * 0.5 : 0));
+      this.swingTilt = 0;
+      maxSpeed = pr.moveSpeed * 0.6;
+    } else if (this.state === 'serveHold' || this.state === 'serveToss') {
+      const sb = this.serveBall;
+      if (sb) target.set(sb.body.p.x + 0.06, sb.body.p.y - 0.02, sb.body.p.z - 0.2);
+      maxSpeed = 2;
+      this.serveUpdate(dt);
+    }
+    // move with speed limit + a bit of smoothing so it looks human
+    _aiTmp.subVectors(target, this.pos);
+    const d = _aiTmp.length(), step = maxSpeed * dt;
+    if (d > step) _aiTmp.multiplyScalar(step / d);
+    this.pos.add(_aiTmp.multiplyScalar(0.9));
+    this.updateVisuals(dt);
+  },
+  // Called every physics sub-step: hit the ball when the planned moment arrives.
+  substep() {
+    if (this.state !== 'track' || this.plan.done) return;
+    const plan = this.plan, now = Game.simTime, ball = plan.ball;
+    if (now < plan.hitTime - 0.006) return;
+    if (!ball || ball.state !== 'live' || !Game.mode || !Game.mode.canAIHit || !Game.mode.canAIHit(ball)) { plan.done = true; this.state = 'recover'; return; }
+    if (ball.body.p.distanceTo(this.pos) <= this.prof.reach) { this.hit(ball); plan.done = true; this.state = 'recover'; return; }
+    if (now > plan.hitTime + 0.05) { plan.done = true; this.state = 'recover'; }   // whiffed
+  },
+  hit(ball) {
+    const pr = this.prof, b = ball.body;
+    const inSp = b.v.length(), inSpin = b.w.length();
+    const pressure = clamp((inSp - 5) / pr.maxSpeed, 0, 1) * 0.7 + clamp(inSpin / pr.maxSpin, 0, 1) * 0.5;
+    const err = Math.random() < pr.errorRate * (1 + pressure * 1.5) ? pick(['net', 'long', 'wide', 'long']) : null;
+    const high = b.p.y - TBL.y;
+    let speed = rand(pr.speed[0], pr.speed[1]);
+    let top = rand(pr.spin[0], pr.spin[1]);
+    let depth = rand(pr.depth[0], pr.depth[1]);
+    let tilt = 0.15;
+    if (high > 0.32 && Math.random() < pr.smash) { speed = pr.smashSpeed * rand(0.92, 1.05); top *= 0.5; depth = rand(0.85, 1.2); tilt = -0.1; }
+    else if (high < 0.12 && Math.random() < pr.push) { speed = rand(3.6, 4.8); top = -rand(60, 150); depth = rand(0.55, 1.0); tilt = 0.6; }
+    let x;
+    if (Math.random() < pr.placement) {
+      const px = PlayerPaddle.active ? PlayerPaddle.cur.pos.x : 0;
+      x = -(Math.sign(px) || pick([-1, 1])) * rand(0.3, pr.width);
+    } else x = rand(-pr.width, pr.width);
+    const target = V3().set(x + gauss() * pr.aimNoise, TBL.y + BALL_R, depth + gauss() * pr.aimNoise * 0.7);
+    target.x = clamp(target.x, -TBL.hw + 0.03, TBL.hw - 0.03);
+    target.z = clamp(target.z, 0.15, TBL.hl - 0.03);
+    if (err === 'long') target.z = TBL.hl + rand(0.1, 0.4);
+    if (err === 'wide') target.x = (Math.sign(target.x) || 1) * (TBL.hw + rand(0.08, 0.3));
+    const p = b.p;
+    const dir = _aiTmp.set(target.x - p.x, 0, target.z - p.z).normalize();
+    const spin = V3().crossVectors(UP, dir).multiplyScalar(top).addScaledVector(UP, (Math.random() * 2 - 1) * pr.sideSpin);
+    let T = clamp(Math.hypot(target.x - p.x, target.z - p.z) / speed * 1.06, 0.22, 1.4);
+    if (err === 'net') { target.set(target.x * 0.5, TBL.y + 0.07, -0.01); T *= 0.75; }
+    solveShot(p, target, T, spin, _aiV);
+    if (!err) for (let k = 0; k < 6 && netClearance(p, _aiV, spin) < 0.03; k++) { T *= 1.12; solveShot(p, target, T, spin, _aiV); }
+    b.v.copy(_aiV); b.w.copy(spin); clampBall(b.v, b.w);
+    ball.lastHitBy = 'ai'; ball.paddleSide = 0;
+    this.swingTilt = tilt;
+    Game.pushPaddleEvent(ball, 'ai', inSp * 0.5 + b.v.length() * 0.5, b.v.length());
+  },
+  // ---- serving ----
+  serve(ball) {
+    this.serveBall = ball; this.state = 'serveHold'; this.serveTimer = 0.9;
+    const x = rand(-0.45, 0.45);
+    Balls.hold(ball, V3().set(x, TBL.y + 0.16, -TBL.hl - 0.12));
+  },
+  serveUpdate(dt) {
+    const ball = this.serveBall;
+    if (!ball) return;
+    if (this.state === 'serveHold') {
+      this.serveTimer -= dt;
+      if (this.serveTimer <= 0) { Balls.launch(ball, ball.body.p, V3().set(0, 2.2, 0), null); this.state = 'serveToss'; Sfx.toss(ball.body.p); }
+    } else if (this.state === 'serveToss') {
+      if (ball.state !== 'live') { this.state = 'idle'; return; }
+      if (ball.body.v.y < 0 && ball.body.p.y < TBL.y + 0.24) { this.serveHit(ball); this.state = 'recover'; this.serveBall = null; }
+    }
+  },
+  serveHit(ball) {
+    const pr = this.prof, b = ball.body, p = b.p.clone();
+    const fault = Math.random() < pr.serveError;
+    const short = Math.random() < pr.shortServe;
+    const z2 = short ? rand(0.3, 0.55) : rand(0.85, 1.18);
+    const x2 = rand(-0.55, 0.55);
+    const kind = pick(['back', 'back', 'side', 'top']);
+    const mag = rand(pr.serveSpin[0], pr.serveSpin[1]);
+    const dir = V3().set(x2 - p.x, 0, z2 - p.z).normalize();
+    const spin = V3();
+    if (kind === 'back') spin.crossVectors(UP, dir).multiplyScalar(-mag);
+    else if (kind === 'top') spin.crossVectors(UP, dir).multiplyScalar(mag);
+    else spin.set(0, (Math.random() < 0.5 ? -1 : 1) * mag, 0).addScaledVector(V3().crossVectors(UP, dir), -mag * 0.3);
+    // For a few first-bounce spots, bisect the flight time so the 2nd bounce lands where we want on your side.
+    let best = null, bestScore = 1e9;
+    const v = V3(), B1 = V3();
+    const secondBounce = (T1) => {         // z of the 2nd bounce (+9 = too long, -9 = stays on AI side)
+      solveShot(p, B1, T1, spin, v);
+      const n = simulateEvents(p, v, spin, 1.6, 2);
+      if (n < 1 || SIM_EVENTS[0].type !== 'table' || SIM_EVENTS[0].side !== 'far') return NaN;
+      if (n < 2) return 9;
+      const e2 = SIM_EVENTS[1];
+      if (e2.type === 'table') return e2.side === 'near' ? e2.p.z : -9;
+      return e2.type === 'floor' ? 9 : NaN;              // net → invalid
+    };
+    for (const z1 of [-1.15, -1.0, -0.85, -0.7]) {
+      B1.set(lerp(p.x, x2, 0.3), TBL.y + BALL_R, z1);
+      let lo = 0.04, hi = 0.4;                           // small T1 = fast = long serve
+      for (let it = 0; it < 9; it++) {
+        const mid = (lo + hi) / 2, z = secondBounce(mid);
+        if (Number.isNaN(z)) hi = mid; else if (z > z2) lo = mid; else hi = mid;
+      }
+      const z = secondBounce((lo + hi) / 2);
+      if (Number.isNaN(z) || z < 0.15 || z > TBL.hl - 0.02) continue;
+      const e2 = SIM_EVENTS[1];
+      const score = Math.abs(z - z2) + 0.5 * Math.abs(e2.p.x - x2) + Math.max(0, 0.05 - netClearance(p, v, spin)) * 10;
+      if (score < bestScore) { bestScore = score; best = v.clone(); }
+    }
+    if (!best) { spin.set(0, 0, 0); solveShot(p, V3().set(p.x * 0.5, TBL.y + BALL_R, -0.7), 0.3, spin, v); best = v.clone(); }
+    if (fault) best.multiplyScalar(rand(1.25, 1.4));     // occasional mistake: serve goes long
+    b.v.copy(best); b.w.copy(spin);
+    ball.lastHitBy = 'ai';
+    this.swingTilt = 0.3;
+    Game.pushPaddleEvent(ball, 'ai', 3, b.v.length());
+  },
+  updateVisuals(dt) {
+    const pr = this.pos;
+    this.paddle.position.copy(pr);
+    // face the player, slightly closed; tilt changes during a swing
+    const N = _aiW.set(-pr.x * 0.2, 0.15 + this.swingTilt * 0.25, 1).normalize();
+    const Y = _aiV.copy(UP).addScaledVector(N, -N.y).normalize();
+    const X = _aiTarget.crossVectors(Y, N);
+    this.paddle.quaternion.setFromRotationMatrix(_aiM.makeBasis(X, Y, N));
+    this.bodyX = lerp(this.bodyX, pr.x * 0.6 + 0.12, Math.min(1, dt * 3));
+    this.body.position.set(this.bodyX, TBL.y + 0.42, -TBL.hl - 0.85);
+    this.head.position.set(this.bodyX, TBL.y + 0.86, -TBL.hl - 0.85);
+    const look = this.ball && this.ball.state === 'live' ? this.ball.body.p : (this.serveBall ? this.serveBall.body.p : camera.getWorldPosition(_aiTmp));
+    this.head.lookAt(look);
+    const shoulder = _aiS.set(this.bodyX - 0.24, TBL.y + 0.67, -TBL.hl - 0.82);
+    const handle = _aiH.set(0, -CONFIG.paddle.halfHeight - 0.06, 0).applyQuaternion(this.paddle.quaternion).add(pr);
+    const a = this.armGeo.attributes.position;
+    a.setXYZ(0, shoulder.x, shoulder.y, shoulder.z); a.setXYZ(1, handle.x, handle.y, handle.z); a.needsUpdate = true;
+  },
+};
+// =====================================================================
+//  14. GAME MODES
+//      Each mode: start(), update(dt), onEvent(e), hud(), aimKind(ball)
+//      (+ onServeBall(ball) when the player serves, canAIHit(ball) for VS AI)
+// =====================================================================
+function serveHint() {
+  if (!renderer.xr.isPresenting) return 'CLICK TO SERVE';
+  return Serve.easy() ? 'PULL TRIGGER TO SERVE' : 'HOLD TRIGGER ON BALL HAND · TOSS · HIT';
+}
+const other = (w) => (w === 'player' ? 'ai' : 'player');
+
+// Random spin for machine balls, relative to the ball's direction of travel
+function machineSpin(maxSpin, from, to) {
+  const spin = V3();
+  if (maxSpin <= 1) return spin;
+  const dir = V3().set(to.x - from.x, 0, to.z - from.z).normalize();
+  const side = V3().crossVectors(UP, dir);          // topspin axis
+  const mag = rand(0.35, 1) * maxSpin;
+  switch (pick(['top', 'back', 'side', 'topside', 'backside'])) {
+    case 'top': spin.copy(side).multiplyScalar(mag); break;
+    case 'back': spin.copy(side).multiplyScalar(-mag * 0.8); break;
+    case 'side': spin.set(0, pick([-1, 1]) * mag * 0.7, 0); break;
+    case 'topside': spin.copy(side).multiplyScalar(mag * 0.7).add(V3().set(0, pick([-1, 1]) * mag * 0.5, 0)); break;
+    default: spin.copy(side).multiplyScalar(-mag * 0.6).add(V3().set(0, pick([-1, 1]) * mag * 0.5, 0));
+  }
+  return spin;
+}
+
+// ---------- A) PRACTICE WALL ----------
+const WallMode = {
+  id: 'wall', name: 'PRACTICE WALL',
+  aimKind() { return 'wall'; },
+  start() {
+    setFolded(true); Machine.show(false); AI.show(false);
+    this.rally = 0; this.best = Save.best('wall'); this.ball = null; this.armed = false; this.touched = false; this.wait = 1.2;
+    Banner.show('PRACTICE WALL', COL.cyan, 1.8, 'Hit the ball against the wall — keep it going!');
+  },
+  update(dt) {
+    if (this.wait > 0) { this.wait -= dt; if (this.wait <= 0) Serve.enable(); }
+  },
+  onServeBall(ball) { this.ball = ball; this.rally = 0; this.armed = false; this.touched = false; },
+  onEvent(e) {
+    if (!this.ball || e.ball !== this.ball) return;
+    if (e.type === 'paddle' && e.who === 'player') { this.armed = true; this.touched = true; }
+    else if (e.type === 'wall' && this.armed) {
+      this.armed = false; this.rally++;
+      Popups.spawn(String(this.rally), this.rally > this.best ? COL.yellow : COL.cyan, V3().set(e.pos.x, e.pos.y + 0.12, 0.05));
+      if (this.rally % 10 === 0) { Sfx.combo(this.rally / 10); Banner.show(`${this.rally} IN A ROW!`, COL.yellow, 0.9); }
+    } else if (e.type === 'floor' || e.type === 'stopped' || e.type === 'arena') this.endRally();
+  },
+  endRally() {
+    const ball = this.ball; this.ball = null; if (ball) Balls.fade(ball, 0.4);
+    if (this.rally > 0) {
+      const isBest = this.rally > this.best;
+      Banner.show(`RALLY ${this.rally}`, isBest ? COL.yellow : COL.white, 1.5, isBest ? 'NEW BEST!' : `Best: ${this.best}`);
+      if (this.rally >= 3) Save.addScore('wall', this.rally);
+      this.best = Math.max(this.best, this.rally);
+      if (this.rally >= 3) Sfx.pointWon(); else Sfx.miss();
+    } else if (!this.touched) Banner.show('SERVE AGAIN', COL.white, 1.1, 'Toss the ball and hit it while it falls');
+    else Sfx.miss();
+    this.rally = 0; this.touched = false; this.armed = false;
+    this.wait = 0.9;
+  },
+  hud() { return { title: 'PRACTICE WALL', mainLabel: 'RALLY', main: this.rally, right: `BEST ${Math.max(this.best, this.rally)}`, sub: Serve.allowed ? serveHint() : '' }; },
+};
+
+// ---------- B) BALL MACHINE / TARGET CHALLENGE ----------
+const TargetMode = {
+  id: 'targets', name: 'TARGET CHALLENGE',
+  aimKind() { return 'far'; },
+  start() {
+    setFolded(false); Machine.show(true); AI.show(false);
+    this.lives = CONFIG.targets.lives; this.score = 0; this.combo = 0; this.mult = 1; this.fired = 0; this.level = 1;
+    this.ball = null; this.wait = CONFIG.machine.firstDelay; this.endTimer = 0; this.best = Save.best('targets');
+    TargetField.reset(); this.fillTargets();
+    Banner.show('TARGET CHALLENGE', COL.pink, 1.8, 'Return the balls onto the glowing targets');
+  },
+  params() {
+    const M = CONFIG.machine, k = (this.level - 1) / (M.maxLevel - 1);
+    return { speed: lerp(M.speed[0], M.speed[1], k), spin: lerp(M.spin[0], M.spin[1], k), spread: lerp(M.spread[0], M.spread[1], k),
+      radius: lerp(M.targetRadius[0], M.targetRadius[1], k), move: this.level >= M.moveFromLevel ? lerp(M.moveSpeed[0], M.moveSpeed[1], k) : 0 };
+  },
+  fillTargets() { const P = this.params(); while (TargetField.activeCount() < CONFIG.targets.count && TargetField.spawn(P.radius, P.move)); },
+  update(dt) {
+    if (this.endTimer > 0) { this.endTimer -= dt; if (this.endTimer <= 0) this.gameOver(); return; }
+    if (!this.ball && this.wait > 0) { this.wait -= dt; if (this.wait <= 0) this.fire(); }
+  },
+  fire() {
+    const P = this.params();
+    const target = V3().set(rand(-P.spread, P.spread), TBL.y + BALL_R, rand(0.5, TBL.hl - 0.22));
+    const from = Machine.head.getWorldPosition(V3());
+    this.ball = Machine.fire(target, P.speed * rand(0.92, 1.08), machineSpin(P.spin, from, target));
+    this.returned = false; this.net = false; this.fired++;
+  },
+  onEvent(e) {
+    const ball = this.ball;
+    if (!ball || e.ball !== ball) return;
+    if (e.type === 'paddle' && e.who === 'player') { this.returned = true; this.net = false; return; }
+    if (e.type === 'net') { this.net = true; return; }
+    if (e.type === 'table') {
+      if (!this.returned) return;                       // the machine ball bouncing on your side
+      if (e.side === 'far') { const t = TargetField.check(e.pos); if (t) this.targetHit(t, e.pos); else this.landed(e.pos); }
+      else this.miss(this.net ? 'NET' : 'OWN SIDE');
+      return;
+    }
+    if (e.type === 'floor' || e.type === 'stopped' || e.type === 'arena') this.miss(this.returned ? (this.net ? 'NET' : 'OUT') : 'MISSED');
+  },
+  targetHit(t, pos) {
+    this.combo++;
+    this.mult = Math.min(CONFIG.targets.maxMultiplier, this.combo);
+    const pts = CONFIG.targets.points * this.mult;
+    this.score += pts;
+    TargetField.explode(t);
+    Sfx.target(pos, this.combo);
+    if (this.mult > 1) Sfx.combo(this.mult);
+    Popups.spawn(this.mult > 1 ? `+${pts} x${this.mult}` : `+${pts}`, this.mult > 1 ? COL.yellow : COL.green, V3().set(pos.x, pos.y + 0.15, pos.z));
+    this.resolve();
+  },
+  landed(pos) {
+    if (this.combo > 1) Banner.show('COMBO LOST', COL.dim, 0.8);
+    this.combo = 0; this.mult = 1;
+    this.score += CONFIG.targets.landingPoints;
+    Popups.spawn(`+${CONFIG.targets.landingPoints}`, COL.cyan, V3().set(pos.x, pos.y + 0.12, pos.z));
+    this.resolve();
+  },
+  miss(reason) {
+    this.lives--; this.combo = 0; this.mult = 1;
+    Sfx.miss();
+    Banner.show(reason, COL.red, 1.0, this.lives > 0 ? `${this.lives} ${this.lives === 1 ? 'life' : 'lives'} left` : '');
+    this.resolve();
+    if (this.lives <= 0) { this.endTimer = 1.3; this.wait = 0; }
+  },
+  resolve() {
+    if (this.ball) Balls.fade(this.ball, 0.5);
+    this.ball = null; this.wait = CONFIG.machine.delay;
+    const lvl = Math.min(CONFIG.machine.maxLevel, 1 + Math.floor(this.fired / CONFIG.machine.levelEvery));
+    if (lvl !== this.level && this.lives > 0) { this.level = lvl; Banner.show(`LEVEL ${lvl}`, COL.cyan, 1.2, 'Faster balls, more spin, smaller targets'); Sfx.levelUp(); }
+    this.fillTargets();
+  },
+  gameOver() {
+    const rank = Save.addScore('targets', this.score);
+    Sfx.gameOver(rank === 0 && this.score > 0);
+    Game.over({ title: 'GAME OVER', lines: [`${this.score} POINTS`, `Reached level ${this.level}`], note: rank === 0 && this.score > 0 ? 'NEW HIGH SCORE!' : `High score: ${Math.max(this.best, this.score)}` });
+  },
+  hud() { return { title: 'TARGET CHALLENGE', mainLabel: 'SCORE', main: this.score, lives: this.lives, right: `x${this.mult}`, sub: `LEVEL ${this.level}   ·   BEST ${Math.max(this.best, this.score)}` }; },
+};
+
+// ---------- D) TIME ATTACK ----------
+const TimeAttackMode = {
+  id: 'timeattack', name: 'TIME ATTACK',
+  aimKind() { return 'far'; },
+  start() {
+    setFolded(false); Machine.show(true); AI.show(false);
+    const C = CONFIG.timeAttack;
+    this.time = C.seconds; this.hits = 0; this.countdown = 3.99; this.ball = null; this.wait = 0; this.done = false; this.endTimer = 0;
+    this.best = Save.best('timeattack'); this.lastTick = 99; this.ballAge = 0;
+    TargetField.reset(); this.fill();
+    Banner.show('TIME ATTACK', COL.pink, 1.0, `${C.seconds} seconds — hit as many targets as you can`);
+  },
+  fill() { const C = CONFIG.timeAttack; while (TargetField.activeCount() < C.targets && TargetField.spawn(C.targetRadius, 0)); },
+  update(dt) {
+    if (this.endTimer > 0) { this.endTimer -= dt; if (this.endTimer <= 0) this.gameOver(); return; }
+    if (this.done) return;
+    if (this.countdown > 0) {
+      const before = Math.ceil(this.countdown); this.countdown -= dt; const after = Math.ceil(this.countdown);
+      if (after !== before && before <= 3) {
+        if (after > 0) { Banner.show(String(after), COL.yellow, 0.6); Sfx.tick(); }
+        else { Banner.show('GO!', COL.green, 0.7); Sfx.go(); this.wait = 0.25; }
+      }
+      return;
+    }
+    this.time -= dt;
+    const sec = Math.ceil(this.time);
+    if (this.time <= 10 && sec !== this.lastTick) { this.lastTick = sec; if (sec > 0) Sfx.tick(); }
+    if (this.time <= 0) { this.time = 0; this.finish(); return; }
+    if (!this.ball) { this.wait -= dt; if (this.wait <= 0) this.fire(); }
+    else { this.ballAge += dt; if (this.ballAge > 3.5) this.resolve(); }
+  },
+  fire() {
+    const C = CONFIG.timeAttack;
+    const target = V3().set(rand(-C.spread, C.spread), TBL.y + BALL_R, rand(0.55, TBL.hl - 0.25));
+    const from = Machine.head.getWorldPosition(V3());
+    this.ball = Machine.fire(target, C.speed * rand(0.92, 1.08), machineSpin(C.spin, from, target));
+    this.returned = false; this.ballAge = 0;
+  },
+  onEvent(e) {
+    if (!this.ball || e.ball !== this.ball || this.done) return;
+    if (e.type === 'paddle' && e.who === 'player') { this.returned = true; return; }
+    if (e.type === 'table' && this.returned) {
+      if (e.side === 'far') {
+        const t = TargetField.check(e.pos);
+        if (t) {
+          this.hits++;
+          TargetField.explode(t); Sfx.target(e.pos, this.hits % 8);
+          Popups.spawn('+1', COL.green, V3().set(e.pos.x, e.pos.y + 0.15, e.pos.z));
+        }
+      }
+      this.resolve();
+      return;
+    }
+    if (e.type === 'floor' || e.type === 'stopped' || e.type === 'arena') this.resolve();
+  },
+  resolve() {
+    if (this.ball) Balls.fade(this.ball, 0.4);
+    this.ball = null; this.wait = CONFIG.timeAttack.feedDelay;
+    this.fill();
+  },
+  finish() {
+    this.done = true;
+    if (this.ball) Balls.fade(this.ball, 0.2);
+    this.ball = null;
+    Banner.show('TIME UP!', COL.pink, 1.4, `${this.hits} targets`);
+    this.endTimer = 1.6;
+  },
+  gameOver() {
+    const rank = this.hits > 0 ? Save.addScore('timeattack', this.hits) : -1;
+    Sfx.gameOver(rank === 0);
+    Game.over({ title: 'TIME UP!', lines: [`${this.hits} TARGETS`, `Best: ${Math.max(this.best, this.hits)}`], note: rank === 0 ? 'NEW HIGH SCORE!' : '' });
+  },
+  hud() {
+    return { title: 'TIME ATTACK', mainLabel: 'SECONDS', main: Math.ceil(this.time), left: `HITS ${this.hits}`, right: `BEST ${Math.max(this.best, this.hits)}`,
+      sub: this.countdown > 0 ? 'GET READY' : (this.time <= 10 ? 'HURRY!' : '') };
+  },
+};
+
+// ---------- C) VS AI MATCH (real rules: 11 points, win by 2, serve every 2 / every 1 at deuce) ----------
+const VsAIMode = {
+  id: 'vsai', name: 'VS AI MATCH',
+  strictFor(server) { return server === 'ai' || !Serve.easy(); },   // easy serve may go straight to the AI side
+  aimKind() {
+    const r = this.ref;
+    if (r && r.phase === 'toss' && r.server === 'player' && this.strictFor('player')) return null;   // real serves: no assist
+    return 'far';
+  },
+  start() {
+    setFolded(false); Machine.show(false); AI.show(true); AI.setProfile(S.aiDifficulty); AI.cancel();
+    this.diff = S.aiDifficulty; this.bestOf = S.bestOf; this.need = this.bestOf === 5 ? 3 : 2;
+    this.games = [0, 0]; this.pts = [0, 0]; this.firstServer = 'player'; this.gameLog = []; this.pending = null; this.ref = null;
+    Banner.show('VS AI', COL.pink, 1.6, `${CONFIG.ai[this.diff].label}  ·  BEST OF ${this.bestOf}`);
+    this.newPoint(1.8);
+  },
+  serverNow() {
+    const [a, b] = this.pts, tot = a + b;
+    const idx = (a >= 10 && b >= 10) ? 10 + (tot - 20) : Math.floor(tot / 2);
+    return idx % 2 === 0 ? this.firstServer : other(this.firstServer);
+  },
+  later(t, fn) { this.pending = { t, fn }; },
+  update(dt) {
+    if (this.pending) { this.pending.t -= dt; if (this.pending.t <= 0) { const f = this.pending.fn; this.pending = null; f(); } }
+  },
+  newPoint(delay = 0) {
+    this.ref = { phase: 'waiting', server: this.serverNow(), ball: null, last: null, lastT: -9, expect: null, bounced: false, net: false, over: false };
+    const go = () => {
+      const r = this.ref;
+      AI.cancel();
+      this.announce();
+      if (r.server === 'player') Serve.enable();
+      else this.later(1.0, () => { if (this.ref !== r) return; const ball = Balls.spawn(); r.ball = ball; r.phase = 'toss'; AI.serve(ball); });
+    };
+    if (delay > 0) this.later(delay, go); else go();
+  },
+  announce() {
+    const lead = (i) => this.pts[i] >= CONFIG.match.pointsToWin - 1 && this.pts[i] - this.pts[1 - i] >= CONFIG.match.winBy - 1;
+    if (lead(0) || lead(1)) {
+      const i = lead(0) ? 0 : 1;
+      const match = this.games[i] === this.need - 1;
+      Banner.show(match ? 'MATCH POINT' : 'GAME POINT', i === 0 ? COL.cyan : COL.pink, 1.5, i === 0 ? 'for YOU' : 'for the AI');
+    } else if (this.pts[0] >= 10 && this.pts[0] === this.pts[1]) Banner.show('DEUCE', COL.yellow, 1.2);
+  },
+  onServeBall(ball) { const r = this.ref; r.ball = ball; r.phase = 'toss'; },
+  canAIHit(ball) { const r = this.ref; return !!r && !r.over && ball === r.ball && r.phase === 'rally' && r.expect === 'ai' && r.bounced; },
+  onEvent(e) {
+    const r = this.ref;
+    if (!r || r.over || e.ball !== r.ball) return;
+    const recv = other(r.server);
+    switch (e.type) {
+      case 'paddle': {
+        const who = e.who;
+        if (who === r.last && e.t - r.lastT < 0.2) { r.lastT = e.t; return; }   // same continuous stroke = one touch
+        if (r.phase === 'toss') {
+          if (who !== r.server) return;
+          r.phase = 'serve'; r.last = who; r.lastT = e.t; r.net = false;
+          if (who === 'player') AI.onIncoming(r.ball);
+          return;
+        }
+        if (r.phase === 'serve' || r.phase === 'serveOwn') {
+          if (who === r.server) return this.award(recv, 'Double hit');
+          return this.volley(who, e.pos);
+        }
+        if (r.phase === 'rally') {
+          if (who !== r.expect) return this.award(other(who), 'Double hit');
+          if (!r.bounced) return this.volley(who, e.pos);
+          r.last = who; r.lastT = e.t; r.expect = other(who); r.bounced = false; r.net = false;
+          if (who === 'player') AI.onIncoming(r.ball);
+        }
+        return;
+      }
+      case 'net': r.net = true; return;
+      case 'table': {
+        const owner = e.side === 'near' ? 'player' : 'ai';
+        if (r.phase === 'toss') return this.reserve();
+        if (r.phase === 'serve') {
+          if (owner === r.server) { r.phase = 'serveOwn'; return; }
+          if (this.strictFor(r.server)) return this.award(recv, 'Serve fault', 'A serve must bounce on your own side first');
+          if (r.net) return this.let();
+          r.phase = 'rally'; r.expect = recv; r.bounced = true; return;
+        }
+        if (r.phase === 'serveOwn') {
+          if (owner === r.server) return this.award(recv, 'Serve fault');
+          if (r.net) return this.let();
+          r.phase = 'rally'; r.expect = recv; r.bounced = true; return;
+        }
+        if (r.phase === 'rally') {
+          if (owner === r.expect) {
+            if (!r.bounced) { r.bounced = true; return; }
+            return this.award(r.last, r.expect === 'player' ? 'Missed' : 'The AI missed');
+          }
+          return this.award(r.expect, r.net ? 'Into the net' : 'Landed on own side');
+        }
+        return;
+      }
+      case 'floor': case 'stopped': case 'arena': {
+        if (r.phase === 'toss') return this.reserve();
+        if (r.phase === 'serve' || r.phase === 'serveOwn') return this.award(recv, r.net ? 'Into the net' : 'Serve fault');
+        if (r.phase === 'rally') {
+          if (r.bounced) return this.award(r.last, r.expect === 'player' ? 'Missed' : 'The AI missed');
+          return this.award(r.expect, r.net ? 'Into the net' : 'Out');
+        }
+      }
+    }
+  },
+  // Touched the ball before it bounced on your side.
+  volley(who, pos) {
+    const beyond = Math.abs(pos.x) > TBL.hw || (who === 'player' ? pos.z > TBL.hl : pos.z < -TBL.hl);
+    if (beyond) this.award(who, 'Out', 'It was already past the table');
+    else this.award(other(who), 'Volley', 'Let the ball bounce on your side first');
+  },
+  reserve() {
+    const r = this.ref; r.over = true;
+    if (r.ball) Balls.fade(r.ball, 0.3);
+    if (r.server === 'player') Banner.show('SERVE AGAIN', COL.white, 1.1, 'Toss it up, then hit it as it falls');
+    this.newPoint(0.9);
+  },
+  let() {
+    const r = this.ref; r.over = true;
+    AI.cancel();
+    if (r.ball) Balls.fade(r.ball, 0.6);
+    Banner.show('LET', COL.yellow, 1.3, 'Net touch on the serve — serve again');
+    this.newPoint(1.5);
+  },
+  award(winner, reason, detail = '') {
+    const r = this.ref; if (r.over) return; r.over = true;
+    Serve.disable(); AI.cancel();
+    if (r.ball) Balls.fade(r.ball, 0.8);
+    const i = winner === 'player' ? 0 : 1;
+    this.pts[i]++;
+    if (i === 0) Sfx.pointWon(); else Sfx.pointLost();
+    Banner.show(i === 0 ? 'YOUR POINT' : 'AI POINT', i === 0 ? COL.cyan : COL.pink, 1.3, detail || reason);
+    const [a, b] = this.pts, P = CONFIG.match;
+    if (Math.max(a, b) >= P.pointsToWin && Math.abs(a - b) >= P.winBy) {
+      const gw = a > b ? 0 : 1;
+      this.games[gw]++; this.gameLog.push(`${a}-${b}`);
+      if (this.games[gw] >= this.need) this.later(1.7, () => this.finishMatch(gw === 0));
+      else this.later(1.7, () => {
+        Banner.show(`GAME TO ${gw === 0 ? 'YOU' : 'AI'}`, gw === 0 ? COL.cyan : COL.pink, 2.0, `Games ${this.games[0]} – ${this.games[1]}`);
+        this.pts = [0, 0];
+        this.firstServer = other(this.firstServer);
+        this.newPoint(2.3);
+      });
+    } else this.newPoint(1.7);
+  },
+  finishMatch(won) {
+    const rec = Save.scores.vsai[this.diff];
+    if (won) rec.w++; else rec.l++;
+    Save.save();
+    Sfx.gameOver(won);
+    Game.over({ title: won ? 'YOU WIN!' : 'AI WINS', win: won, lines: [`${this.games[0]} – ${this.games[1]}`, this.gameLog.join('    ')],
+      note: `${CONFIG.ai[this.diff].label}: ${rec.w} W – ${rec.l} L` });
+  },
+  hud() {
+    const r = this.ref;
+    let sub = `GAMES ${this.games[0]} – ${this.games[1]}   ·   BEST OF ${this.bestOf}`;
+    if (r && r.server === 'player' && Serve.allowed) sub = serveHint();
+    return { title: `VS AI · ${CONFIG.ai[this.diff].label}`, scores: this.pts.slice(), serving: r ? r.server : null, sub };
+  },
+};
+
+const MODES = { wall: WallMode, targets: TargetMode, vsai: VsAIMode, timeattack: TimeAttackMode };
+
+// =====================================================================
+//  15. GAME STATE MACHINE + EVENT ROUTING
+// =====================================================================
+const Game = {
+  state: 'menu', mode: null, modeId: null, simTime: 0, time: 0, frameCount: 0, events: [],
+  pushEvent(type, ball, side, speed) { this.events.push({ type, ball, side, speed: speed || 0, pos: ball.body.p.clone() }); },
+  pushPaddleEvent(ball, who, impact, out) { this.events.push({ type: 'paddle', ball, who, speed: impact, out, pos: ball.body.p.clone(), t: this.simTime }); },
+  cleanup() {
+    Balls.clear(); TargetField.reset(); Machine.show(false); AI.cancel(); Serve.disable();
+    this.events.length = 0; Banner.panel.mesh.visible = false;
+  },
+  start(id) {
+    if (!MODES[id]) return;
+    this.cleanup();
+    this.modeId = id; this.mode = MODES[id]; this.state = 'play';
+    Menu.hide(); HUD.show(true);
+    PlayerPaddle.resetMotion();
+    this.mode.start();
+    HUD.place(id === 'wall');
+  },
+  pause() { if (this.state !== 'play') return; this.state = 'pause'; Menu.show('pause'); },
+  resume() { if (this.state !== 'pause') return; this.state = 'play'; Menu.hide(); PlayerPaddle.resetMotion(); },
+  toMenu() {
+    this.cleanup();
+    this.state = 'menu'; this.mode = null; this.modeId = null;
+    setFolded(false); HUD.show(false); AI.show(true);
+    Menu.show('main');
+  },
+  over(data) {
+    this.state = 'over';
+    Serve.disable(); AI.cancel();
+    Menu.show('gameover', data);
+  },
+  processEvents() {
+    for (const e of this.events) {
+      switch (e.type) {
+        case 'paddle': {
+          const s = clamp(e.out / 15, 0, 1);
+          Particles.burst(e.pos, strengthColor(s), Math.round(6 + CONFIG.effects.sparks * s), 1 + 2.6 * s, 0.35, 0.016, 2);
+          if (e.who === 'player') { Sfx.paddle(e.pos, s); Input.pulse(Input.paddleCtrl(), 0.25 + 0.75 * s, 16 + 40 * s); }
+          else Sfx.aiPaddle(e.pos, s);
+          break;
+        }
+        case 'table': {
+          Sfx.table(e.pos, clamp(e.speed / 6, 0, 1));
+          Rings.spawn(_ringPos.set(e.pos.x, TBL.y + 0.002, e.pos.z), e.side === 'near' ? 0x2ff3ff : 0xff2bd6, 0.012, 0.07, 0.3);
+          break;
+        }
+        case 'net': Sfx.net(e.pos); break;
+        case 'wall': Sfx.wall(e.pos, clamp(e.speed / 8, 0, 1)); break;
+        case 'floor': if (e.speed > 0.8) Sfx.floor(e.pos, clamp(e.speed / 6, 0, 1)); break;
+        case 'edge': Sfx.table(e.pos, 0.25); break;
+      }
+      if (this.state === 'play' && this.mode) this.mode.onEvent(e);
+    }
+    this.events.length = 0;
+  },
+};
+const _ringPos = V3();
+
+function onTableMoved() {
+  Machine.place();
+  HUD.place(Game.modeId === 'wall' && Game.state !== 'menu');
+}
+
+// =====================================================================
+//  16. PHYSICS LOOP — fixed sub-steps, paddle pose interpolated per sub-step
+// =====================================================================
+const Physics = {
+  acc: 0,
+  update(dt) {
+    const h = 1 / CONFIG.physics.stepsPerSecond;
+    this.acc += dt;
+    let n = Math.floor(this.acc / h);
+    if (n > 60) { n = 60; this.acc = 0; } else this.acc -= n * h;
+    if (n === 0) return;           // keep sweeping from the last simulated paddle pose next frame
+    for (let i = 0; i < n; i++) {
+      const a0 = i / n, a1 = (i + 1) / n;
+      Game.simTime += h;
+      for (const ball of Balls.list) {
+        if (ball.state !== 'live') continue;
+        const b = ball.body;
+        b.prev.copy(b.p);
+        integrate(b.p, b.v, b.w, h);
+        if (PlayerPaddle.active) paddleCollide(ball, a0, a1);
+        collideEnv(b, h, ball.cb);
+        ball.recordTrail();
+        if (b.v.lengthSq() < 0.09) {
+          ball.slowTime += h;
+          if (ball.slowTime > 0.8 && !ball.stoppedSent) { ball.stoppedSent = true; Game.pushEvent('stopped', ball, null, 0); }
+        } else ball.slowTime = 0;
+      }
+      AI.substep();
+    }
+    PlayerPaddle.commitSim();
+  },
+};
+
+// =====================================================================
+//  17. VR SESSION, RECENTER, BUTTONS
+// =====================================================================
+function recenter() {
+  if (!renderer.xr.isPresenting) return;
+  rig.updateMatrixWorld(true);
+  renderer.xr.updateCamera(camera);
+  const local = camera.position.clone();                 // head position inside the rig
+  const fwd = V3().set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const yaw = Math.atan2(-fwd.x, -fwd.z);
+  rig.rotation.set(0, -yaw, 0);
+  const rot = local.applyAxisAngle(UP, -yaw);
+  rig.position.set(-rot.x, 0, TBL.hl + CONFIG.player.distanceBehindTable - rot.z);
+  rig.updateMatrixWorld(true);
+  renderer.xr.updateCamera(camera);
+  PlayerPaddle.active = false; OffHand.active = false;    // avoid fake "swing" from the jump
+  if (Menu.visible) Menu.place();
+}
+
+const XRSession = {
+  session: null, needRecenter: false, frames: 0,
+  async init() {
+    const btn = document.getElementById('vrButton'), status = document.getElementById('vrStatus');
+    let ok = false;
+    if (navigator.xr) { try { ok = await navigator.xr.isSessionSupported('immersive-vr'); } catch (e) { ok = false; } }
+    if (!ok) {
+      btn.textContent = 'VR NOT AVAILABLE';
+      status.textContent = window.isSecureContext ? 'No VR headset found — you are in desktop test mode.' : 'WebXR needs HTTPS — you are in desktop test mode.';
+      return;
+    }
+    btn.disabled = false; btn.textContent = 'ENTER VR';
+    status.textContent = 'Put on your headset and press ENTER VR';
+    btn.addEventListener('click', () => this.toggle());
+  },
+  async toggle() {
+    userGesture();
+    if (this.session) { this.session.end(); return; }
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+      this.session = session;
+      session.addEventListener('end', () => this.onEnd());
+      session.addEventListener('visibilitychange', () => { if (session.visibilityState !== 'visible' && Game.state === 'play') Game.pause(); });
+      await renderer.xr.setSession(session);
+      this.onStart();
+    } catch (e) {
+      this.session = null;
+      window.__showError('Could not start VR: ' + (e && e.message ? e.message : e));
+    }
+  },
+  onStart() {
+    Desktop.active = false;
+    document.getElementById('vrButton').textContent = 'EXIT VR';
+    document.getElementById('desktopLabel').style.display = 'none';
+    document.getElementById('desktopHelp').style.display = 'none';
+    this.needRecenter = true; this.frames = 0;
+    PlayerPaddle.active = false; PlayerPaddle.swingT = -1; PlayerPaddle.setGhost(false);
+    if (Menu.visible) Menu.render();
+  },
+  onEnd() {
+    this.session = null;
+    Desktop.active = true;
+    rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); rig.updateMatrixWorld(true);
+    placeDesktopCamera();
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    document.getElementById('vrButton').textContent = 'ENTER VR';
+    document.getElementById('desktopLabel').style.display = '';
+    document.getElementById('desktopHelp').style.display = '';
+    PlayerPaddle.active = false; PlayerPaddle.setGhost(true);
+    if (Game.state === 'play') Game.pause();
+    else if (Menu.visible) { Menu.place(); Menu.render(); }
+  },
+};
+
+function handleButtons() {
+  if (renderer.xr.isPresenting) {
+    if (Input.anyDown(BTN.B)) { if (Game.state === 'play') Game.pause(); else if (Game.state === 'pause' && Menu.screen === 'pause') Game.resume(); }
+    if (Input.anyDown(BTN.A)) recenter();
+    return;
+  }
+  const esc = Desktop.consumeKey('Escape') || Desktop.consumeKey('KeyP');
+  if (esc) { if (Game.state === 'play') Game.pause(); else if (Game.state === 'pause') Game.resume(); }
+  if (Desktop.consumeKey('KeyM') && Game.state !== 'menu') Game.toMenu();
+  if (Game.state === 'menu' && Menu.screen === 'main') {
+    if (Desktop.consumeKey('Digit1')) Game.start('wall');
+    else if (Desktop.consumeKey('Digit2')) Game.start('targets');
+    else if (Desktop.consumeKey('Digit3')) Game.start('vsai');
+    else if (Desktop.consumeKey('Digit4')) Game.start('timeattack');
+  }
+  if (Game.state === 'over' && Desktop.consumeKey('Enter')) Game.start(Game.modeId);
+  if (Game.state === 'play' && (Desktop.click || Desktop.consumeKey('Space'))) {
+    if (Serve.allowed) Desktop.serveRequest = true; else PlayerPaddle.desktopSwing();
+  }
+}
+
+// =====================================================================
+//  18. MAIN LOOP
+// =====================================================================
+const _camPos = V3(), _vs = new THREE.Vector2();
+function viewportHalfHeight() {
+  if (renderer.xr.isPresenting) {
+    const cams = renderer.xr.getCamera().cameras;
+    if (cams.length && cams[0].viewport && cams[0].viewport.w > 0) return cams[0].viewport.w / 2;
+    return 800;
+  }
+  return renderer.getDrawingBufferSize(_vs).y / 2;
+}
+
+let lastTime = performance.now();
+function frame() {
+  const now = performance.now();
+  const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+  lastTime = now;
+  Game.time += dt; Game.frameCount++;
+  const vr = renderer.xr.isPresenting;
+
+  rig.updateMatrixWorld(true);
+  if (vr) renderer.xr.updateCamera(camera);
+  camera.getWorldPosition(_camPos);
+  if (vr && XRSession.needRecenter && ++XRSession.frames > 3) { XRSession.needRecenter = false; recenter(); camera.getWorldPosition(_camPos); }
+
+  Input.update();
+  handleButtons();
+  PlayerPaddle.update(dt, Game.time);
+  OffHand.update(Game.time);
+  Pointers.update(_camPos);
+
+  if (Game.state === 'play') {
+    Serve.update();
+    Game.mode.update(dt);
+  }
+  if (AI.body.visible && Game.state !== 'pause') AI.update(dt);
+  if (Game.state !== 'pause') { Physics.update(dt); Game.processEvents(); }
+  else PlayerPaddle.commitSim();
+
+  updateFold(dt);
+  TargetField.update(dt, Game.time);
+  Machine.update(dt, Game.time);
+  Balls.update(dt);
+  Trails.update();
+  Particles.update(dt);
+  Rings.update(dt);
+  Popups.update(dt, _camPos);
+  Banner.update(dt, _camPos);
+  HUD.timer = (HUD.timer || 0) - dt;
+  if (Game.mode && Game.state !== 'menu' && HUD.timer <= 0) { HUD.timer = 0.1; HUD.set(Game.mode.hud()); }   // 10 Hz is plenty
+  GLOW_UNIFORMS.uScale.value = viewportHalfHeight();
+  Sfx.updateListener(camera);
+  Desktop.endFrame();
+  Desktop.serveRequest = false;
+  renderer.render(scene, camera);
+}
+
+// =====================================================================
+//  19. STARTUP
+// =====================================================================
+function init() {
+  Particles.init(); Rings.init(); Popups.init();
+  Balls.init(); Trails.init();
+  Input.init(); Desktop.init();
+  PlayerPaddle.init(); OffHand.init();
+  Menu.init(); HUD.init(); Banner.init(); Pointers.init();
+  TargetField.init(); Machine.init(); AI.init();
+  setFolded(false, true);
+  placeDesktopCamera();
+  AI.show(true);
+  Menu.show(Save.tutorialSeen ? 'main' : 'tutorial');
+  window.addEventListener('resize', () => {
+    if (renderer.xr.isPresenting) return;
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+  XRSession.init();
+  renderer.setAnimationLoop(frame);
+  document.getElementById('loading').style.display = 'none';
+  window.__gameStarted = true;
+  // Handy for debugging in the browser console
+  window.NeonPong = { Sfx, Music, rig, camera, renderer, OffHand, Pointers, XRSession, integrate, collideEnv, paddleCollide, bounceOff, predictLanding, netClearance, applyAimAssist, Input, TargetField, Machine, VsAIMode, recenter, CONFIG, Game, Balls, AI, PlayerPaddle, Physics, Menu, Save, TBL, ENV, Serve, Desktop, solveShot, simulateEvents, MODES };
+}
+init();
+</script>
+</body>
+</html>
